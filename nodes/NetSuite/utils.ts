@@ -195,6 +195,57 @@ export function buildTriggerQuery(opts: {
 	);
 }
 
+// ---------------------------------------------------------------------------
+// Deleted records (trigger event "Record Deleted")
+//
+// SuiteQL exposes deletions in the `deletedrecord` table. Its column names are
+// UNVERIFIED against a live account and kept here, in one place, so a sandbox
+// check can correct them without touching the query logic.
+// ---------------------------------------------------------------------------
+
+export const DELETED_RECORD_TABLE = 'deletedrecord';
+export const DELETED_RECORD_COLUMNS = {
+	deletedDate: 'deleteddate',
+	recordId: 'recordid',
+	recordType: 'recordtypeid',
+	type: 'type',
+	name: 'name',
+} as const;
+
+function sqlString(value: string): string {
+	return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+/** WHERE fragment selecting deletions of one record type (case-insensitive) */
+export function buildDeletedTypeFilter(recordType: string): string {
+	return `UPPER(t.${DELETED_RECORD_COLUMNS.recordType}) = UPPER(${sqlString(recordType)})`;
+}
+
+export function buildDeletedBaselineQuery(recordType: string): string {
+	const c = DELETED_RECORD_COLUMNS;
+	return (
+		`SELECT TO_CHAR(MAX(t.${c.deletedDate}), '${NS_TS_FORMAT}') AS ${WM_COLUMN} ` +
+		`FROM ${DELETED_RECORD_TABLE} t WHERE ${buildDeletedTypeFilter(recordType)}`
+	);
+}
+
+export function buildDeletedRecordQuery(opts: {
+	recordType: string;
+	fields: string;
+	additionalFilters: string;
+	watermark: string;
+}): string {
+	const c = DELETED_RECORD_COLUMNS;
+	const since = `TO_DATE('${opts.watermark}', '${NS_TS_FORMAT}')`;
+	const selected = opts.fields.trim() === '*' || !opts.fields.trim() ? 't.*' : opts.fields;
+	let where = `t.${c.deletedDate} >= ${since} AND ${buildDeletedTypeFilter(opts.recordType)}`;
+	if (opts.additionalFilters.trim()) where += ` ${opts.additionalFilters.trim()}`;
+	return (
+		`SELECT ${selected}, t.${c.recordId} AS ${WM_ID_COLUMN}, TO_CHAR(t.${c.deletedDate}, '${NS_TS_FORMAT}') AS ${WM_COLUMN} ` +
+		`FROM ${DELETED_RECORD_TABLE} t WHERE ${where} ORDER BY t.${c.deletedDate}, t.${c.recordId}`
+	);
+}
+
 /**
  * Drop rows already emitted on the previous watermark second, strip helper
  * columns, and compute the state for the next poll.
@@ -747,6 +798,22 @@ export function encodeRecordRef(id: string): string {
 	const value = String(id);
 	if (value.startsWith('eid:')) return `eid:${encodeURIComponent(value.slice(4))}`;
 	return encodeURIComponent(value);
+}
+
+/** Query string for write options: replace=<sublists> and replaceSelectedFields=true */
+export function buildWriteQs(options: { replaceSublists?: string; replaceSelectedFields?: boolean }): IDataObject {
+	const qs: IDataObject = {};
+	const sublists = String(options.replaceSublists ?? '')
+		.split(',')
+		.map((name) => name.trim())
+		.filter(Boolean);
+	if (sublists.length) qs.replace = sublists.join(',');
+	if (options.replaceSelectedFields) qs.replaceSelectedFields = 'true';
+	return qs;
+}
+
+export function buildTransformPath(fromType: string, id: string, toType: string): string {
+	return `${fromType}/${encodeRecordRef(id)}/!transform/${toType}`;
 }
 
 /** Upsert path. v1 kept its historical `{field}={value}` form; v2 uses `eid:{value}` */

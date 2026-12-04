@@ -10,6 +10,8 @@ import { NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
 import {
 	applyWatermark,
 	buildBaselineQuery,
+	buildDeletedBaselineQuery,
+	buildDeletedRecordQuery,
 	buildSuiteTalkBaseUrl,
 	buildTriggerQuery,
 	EPOCH_WATERMARK,
@@ -34,8 +36,9 @@ export class NetSuiteTrigger implements INodeType {
 		version: [1, 2],
 		defaultVersion: 2,
 		polling: true,
-		subtitle: '={{$parameter["event"] + " on " + ($parameter["recordType"].value || $parameter["recordType"])}}',
-		description: 'Starts the workflow when NetSuite records are created or updated',
+		subtitle:
+			'={{$parameter["event"] + " on " + ($parameter["recordType"].value || $parameter["recordType"])}}',
+		description: 'Starts the workflow when NetSuite records are created, updated or deleted',
 		defaults: {
 			name: 'NetSuite Trigger',
 		},
@@ -56,13 +59,15 @@ export class NetSuiteTrigger implements INodeType {
 		},
 		hints: [
 			{
-				message: 'Polling triggers check for changes at intervals. For real-time, sub-second triggers, <a href="https://invoqtech.com/?utm_source=n8n&utm_medium=node-hint" target="_blank">InvoQ</a> can deploy custom SuiteScript webhooks in your NetSuite account.',
+				message:
+					'Polling triggers check for changes at intervals. For real-time, sub-second triggers, <a href="https://invoqtech.com/?utm_source=n8n&utm_medium=node-hint" target="_blank">InvoQ</a> can deploy custom SuiteScript webhooks in your NetSuite account.',
 				type: 'info' as const,
 				location: 'ndv' as const,
 				whenToDisplay: 'always' as const,
 			},
 			{
-				message: 'Processing large volumes of records? <a href="https://invoqtech.com/?utm_source=n8n&utm_medium=node-hint" target="_blank">InvoQ</a> can build custom Map/Reduce scripts for high-performance bulk NetSuite operations.',
+				message:
+					'Processing large volumes of records? <a href="https://invoqtech.com/?utm_source=n8n&utm_medium=node-hint" target="_blank">InvoQ</a> can build custom Map/Reduce scripts for high-performance bulk NetSuite operations.',
 				type: 'info' as const,
 				location: 'ndv' as const,
 				whenToDisplay: 'afterExecution' as const,
@@ -95,13 +100,48 @@ export class NetSuiteTrigger implements INodeType {
 				default: 'createdOrUpdated',
 				description: 'The event type to listen for',
 				required: true,
+				displayOptions: { show: { '@version': [1] } },
+			},
+			{
+				displayName: 'Event',
+				name: 'event',
+				type: 'options',
+				options: [
+					{
+						name: 'Record Created',
+						value: 'created',
+						description: 'Trigger when a new record is created',
+					},
+					{
+						name: 'Record Deleted',
+						value: 'deleted',
+						description:
+							"Trigger when a record of this type is deleted (reads the SuiteQL deletedrecord table; output has the deleted record's ID, type and name, not its fields)",
+					},
+					{
+						name: 'Record Updated',
+						value: 'updated',
+						description:
+							'Trigger when an existing record is modified after it was created (version 2 also catches records created and then edited between two polls)',
+					},
+					{
+						name: 'Record Created or Updated',
+						value: 'createdOrUpdated',
+						description: 'Trigger when a record is created or modified',
+					},
+				],
+				default: 'createdOrUpdated',
+				description: 'The event type to listen for',
+				required: true,
+				displayOptions: { show: { '@version': [{ _cnd: { gte: 2 } }] } },
 			},
 			{
 				displayName: 'Return Fields',
 				name: 'returnFields',
 				type: 'string',
 				default: '*',
-				description: 'Comma-separated list of fields to return (e.g., "ID,companyname,email"). Use * for all fields.',
+				description:
+					'Comma-separated list of fields to return (e.g., "ID,companyname,email"). Use * for all fields.',
 			},
 			{
 				displayName: 'Options',
@@ -116,14 +156,16 @@ export class NetSuiteTrigger implements INodeType {
 						name: 'dateCreatedField',
 						type: 'string',
 						default: 'datecreated',
-						description: 'The SuiteQL field name for record creation date. Override for custom records that use a different field.',
+						description:
+							'The SuiteQL field name for record creation date. Override for custom records that use a different field.',
 					},
 					{
 						displayName: 'Date Field (Modified)',
 						name: 'dateModifiedField',
 						type: 'string',
 						default: 'lastmodifieddate',
-						description: 'The SuiteQL field name for last modified date. Override for custom records that use a different field.',
+						description:
+							'The SuiteQL field name for last modified date. Override for custom records that use a different field.',
 					},
 					{
 						displayName: 'Additional Filters',
@@ -131,14 +173,16 @@ export class NetSuiteTrigger implements INodeType {
 						type: 'string',
 						default: '',
 						placeholder: 'AND subsidiary = 1',
-						description: 'Additional SuiteQL WHERE clause fragment to narrow the polling scope (e.g., "AND subsidiary = 1")',
+						description:
+							'Additional SuiteQL WHERE clause fragment to narrow the polling scope (e.g., "AND subsidiary = 1")',
 					},
 					{
 						displayName: 'Manual Test Lookback (Hours)',
 						name: 'lookbackHours',
 						type: 'number',
 						default: 24,
-						description: 'When testing manually, how many hours before the most recent change in NetSuite to start from. Does not affect production polling.',
+						description:
+							'When testing manually, how many hours before the most recent change in NetSuite to start from. Does not affect production polling.',
 						typeOptions: {
 							minValue: 1,
 						},
@@ -159,7 +203,8 @@ export class NetSuiteTrigger implements INodeType {
 						type: 'string',
 						default: '',
 						placeholder: 'AND subsidiary = 1',
-						description: 'Additional SuiteQL WHERE clause fragment to narrow the polling scope (e.g., "AND subsidiary = 1")',
+						description:
+							'Additional SuiteQL WHERE clause fragment to narrow the polling scope (e.g., "AND subsidiary = 1")',
 					},
 					{
 						displayName: 'Date Field (Created)',
@@ -176,14 +221,16 @@ export class NetSuiteTrigger implements INodeType {
 						type: 'string',
 						default: '',
 						placeholder: 'lastmodifieddate',
-						description: 'The SuiteQL column holding the last modified date. Leave empty to use lastmodifieddate.',
+						description:
+							'The SuiteQL column holding the last modified date. Leave empty to use lastmodifieddate.',
 					},
 					{
 						displayName: 'Manual Test Lookback (Hours)',
 						name: 'lookbackHours',
 						type: 'number',
 						default: 24,
-						description: 'When testing manually, how many hours before the most recent change in NetSuite to start from. Does not affect production polling.',
+						description:
+							'When testing manually, how many hours before the most recent change in NetSuite to start from. Does not affect production polling.',
 						typeOptions: {
 							minValue: 1,
 						},
@@ -228,6 +275,7 @@ export class NetSuiteTrigger implements INodeType {
 		const additionalFilters = (options.additionalFilters as string) || '';
 		const lookbackHours = (options.lookbackHours as number) || 24;
 		const watermarkField = event === 'created' ? source.createdField : source.modifiedField;
+		const isDeletedEvent = isV2 && event === 'deleted';
 
 		const credentials = await this.getCredentials('netSuiteInvoqApi');
 		const suiteTalkBase = buildSuiteTalkBaseUrl(credentials.accountId as string);
@@ -259,7 +307,9 @@ export class NetSuiteTrigger implements INodeType {
 			// State saved by versions before 1.0.0 (lastTimeChecked) is replaced, not replayed.
 			let state = webhookData.trigger as TriggerState | undefined;
 			if (!state || !state.watermark) {
-				query = buildBaselineQuery(source.table, watermarkField, source.typeCode);
+				query = isDeletedEvent
+					? buildDeletedBaselineQuery(recordType)
+					: buildBaselineQuery(source.table, watermarkField, source.typeCode);
 				const res = await runSuiteQL(query, 1, 0);
 				const items = (res.items as IDataObject[]) || [];
 				const latest = (items[0]?.[WM_COLUMN] as string) || EPOCH_WATERMARK;
@@ -271,17 +321,24 @@ export class NetSuiteTrigger implements INodeType {
 				state = { watermark: shiftTimestamp(latest, -lookbackHours), boundaryIds: [] };
 			}
 
-			query = buildTriggerQuery({
-				recordType: source.table,
-				typeCode: source.typeCode,
-				typeVersion,
-				event,
-				fields: returnFields,
-				dateCreatedField: source.createdField,
-				dateModifiedField: source.modifiedField,
-				additionalFilters,
-				watermark: state.watermark,
-			});
+			query = isDeletedEvent
+				? buildDeletedRecordQuery({
+						recordType,
+						fields: returnFields,
+						additionalFilters,
+						watermark: state.watermark,
+					})
+				: buildTriggerQuery({
+						recordType: source.table,
+						typeCode: source.typeCode,
+						typeVersion,
+						event,
+						fields: returnFields,
+						dateCreatedField: source.createdField,
+						dateModifiedField: source.modifiedField,
+						additionalFilters,
+						watermark: state.watermark,
+					});
 			this.logger.debug(`NetSuite Trigger polling: ${query}`);
 
 			const rows: IDataObject[] = [];
@@ -315,7 +372,9 @@ export class NetSuiteTrigger implements INodeType {
 
 			if (items.length > 0) {
 				if (isV2) return [this.helpers.returnJsonArray(items)];
-				return [this.helpers.returnJsonArray(items.map((item) => ({ ...item, _triggerMeta: meta })))];
+				return [
+					this.helpers.returnJsonArray(items.map((item) => ({ ...item, _triggerMeta: meta }))),
+				];
 			}
 
 			if (isManualRun) {

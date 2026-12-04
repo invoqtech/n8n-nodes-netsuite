@@ -11,7 +11,9 @@ import { NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
 import {
 	buildRestletBaseUrl,
 	buildSuiteTalkBaseUrl,
+	buildTransformPath,
 	buildUpsertPath,
+	buildWriteQs,
 	buildWriteResult,
 	collectPages,
 	DEFAULT_MAX_RETRIES,
@@ -122,6 +124,7 @@ export class NetSuite implements INodeType {
 				noDataExpression: true,
 				displayOptions: {
 					show: {
+						'@version': [1],
 						resource: ['record'],
 					},
 				},
@@ -155,6 +158,64 @@ export class NetSuite implements INodeType {
 						value: 'getAll',
 						description: 'Get many records',
 						action: 'Get many records',
+					},
+					{
+						name: 'Update',
+						value: 'update',
+						description: 'Update a record',
+						action: 'Update a record',
+					},
+				],
+				default: 'get',
+			},
+
+			{
+				displayName: 'Operation',
+				name: 'operation',
+				type: 'options',
+				noDataExpression: true,
+				displayOptions: {
+					show: {
+						'@version': [{ _cnd: { gte: 2 } }],
+						resource: ['record'],
+					},
+				},
+				options: [
+					{
+						name: 'Create',
+						value: 'create',
+						description: 'Create a new record',
+						action: 'Create a record',
+					},
+					{
+						name: 'Create or Update',
+						value: 'upsert',
+						description: 'Create a new record, or update the current one if it already exists (upsert)',
+						action: 'Upsert a record',
+					},
+					{
+						name: 'Delete',
+						value: 'delete',
+						description: 'Delete a record',
+						action: 'Delete a record',
+					},
+					{
+						name: 'Get',
+						value: 'get',
+						description: 'Get a record',
+						action: 'Get a record',
+					},
+					{
+						name: 'Get Many',
+						value: 'getAll',
+						description: 'List records. Returns each record\'s ID and links only, unless Fetch Full Records is on.',
+						action: 'Get many records',
+					},
+					{
+						name: 'Transform',
+						value: 'transform',
+						description: 'Create a new record from an existing one, e.g. a sales order into an item fulfillment or invoice',
+						action: 'Transform a record',
 					},
 					{
 						name: 'Update',
@@ -247,7 +308,24 @@ export class NetSuite implements INodeType {
 				displayOptions: {
 					show: {
 						resource: ['record'],
-						operation: ['get', 'delete', 'update'],
+						operation: ['get', 'delete', 'update', 'transform'],
+					},
+				},
+			},
+			{
+				displayName: 'Target Record Type',
+				name: 'targetRecordType',
+				type: 'string',
+				default: '',
+				required: true,
+				placeholder: 'e.g. itemFulfillment',
+				description:
+					'The record type to create from the source record, e.g. itemFulfillment or invoice from a salesOrder, or vendorBill from a purchaseOrder',
+				displayOptions: {
+					show: {
+						'@version': [{ _cnd: { gte: 2 } }],
+						resource: ['record'],
+						operation: ['transform'],
 					},
 				},
 			},
@@ -304,7 +382,7 @@ export class NetSuite implements INodeType {
 				displayOptions: {
 					show: {
 						resource: ['record'],
-						operation: ['create', 'update', 'upsert'],
+						operation: ['create', 'update', 'upsert', 'transform'],
 					},
 				},
 				options: [
@@ -334,12 +412,53 @@ export class NetSuite implements INodeType {
 				},
 				options: [
 					{
+						displayName: 'Replace Selected Fields',
+						name: 'replaceSelectedFields',
+						type: 'boolean',
+						default: false,
+						description:
+							'Whether to send replaceSelectedFields=true, so fields and sublists named in Replace Sublists are replaced as a whole rather than merged',
+					},
+					{
+						displayName: 'Replace Sublists',
+						name: 'replaceSublists',
+						type: 'string',
+						default: '',
+						placeholder: 'item,addressbook',
+						description:
+							'Comma-separated sublists to replace instead of merge (sent as replace=...). Lines not in the request are removed from these sublists.',
+					},
+					{
 						displayName: 'Return Full Record',
 						name: 'returnFullRecord',
 						type: 'boolean',
 						default: false,
 						description:
 							'Whether to read the record back after writing it and return all of its fields. NetSuite itself only returns the new record\'s ID.',
+					},
+				],
+			},
+			{
+				displayName: 'Options',
+				name: 'transformOptions',
+				type: 'collection',
+				placeholder: 'Add Option',
+				default: {},
+				displayOptions: {
+					show: {
+						'@version': [{ _cnd: { gte: 2 } }],
+						resource: ['record'],
+						operation: ['transform'],
+					},
+				},
+				options: [
+					{
+						displayName: 'Return Full Record',
+						name: 'returnFullRecord',
+						type: 'boolean',
+						default: false,
+						description:
+							'Whether to read the new record back and return all of its fields. NetSuite itself only returns the new record\'s ID.',
 					},
 				],
 			},
@@ -393,6 +512,23 @@ export class NetSuite implements INodeType {
 						type: 'boolean',
 						default: false,
 						description: `Whether to return the rows read so far instead of failing when the ${MAX_PAGES}-page safety limit is reached`,
+					},
+					{
+						displayName: 'Fetch Full Records',
+						name: 'fetchFullRecords',
+						type: 'boolean',
+						default: false,
+						description:
+							'Whether to read each listed record in full (one extra request per record). The list itself only returns each record\'s ID and links.',
+					},
+					{
+						displayName: 'Filter (Q)',
+						name: 'q',
+						type: 'string',
+						default: '',
+						placeholder: 'email START_WITH "a" AND isinactive IS false',
+						description:
+							'NetSuite record collection filter, sent as the q query parameter. For joins or computed columns use the SuiteQL resource.',
 					},
 				],
 			},
@@ -823,7 +959,12 @@ async function executeRecord(ctx: OperationContext, operation: string, i: number
 	const recordType = fn.getNodeParameter('recordType', i, '', { extractValue: true }) as string;
 	const recordUrl = `${suiteTalkBase}/record/v1/${recordType}`;
 	const refUrl = (id: string) => `${recordUrl}/${isV2 ? encodeRecordRef(id) : id}`;
-	const writeOptions = isV2 ? (fn.getNodeParameter('writeOptions', i, {}) as IDataObject) : {};
+	const writeOptions = !isV2
+		? {}
+		: ((operation === 'transform'
+				? fn.getNodeParameter('transformOptions', i, {})
+				: fn.getNodeParameter('writeOptions', i, {})) as IDataObject);
+	const writeQs = isV2 && operation !== 'transform' ? buildWriteQs(writeOptions) : {};
 
 	const finishWrite = async (response: unknown, fallbackId?: string): Promise<IDataObject[]> => {
 		const result = buildWriteResult(response, fallbackId);
@@ -868,19 +1009,29 @@ async function executeRecord(ctx: OperationContext, operation: string, i: number
 		}
 
 		const listOptions = fn.getNodeParameter('listOptions', i, {}) as IDataObject;
+		const q = String(listOptions.q ?? '').trim();
 		const { items, truncated } = await collectPages(
 			async (pageLimit, offset) => {
 				const response = (await ctx.request({
 					method: 'GET',
 					url: recordUrl,
-					qs: { limit: pageLimit, offset },
+					qs: { limit: pageLimit, offset, ...(q ? { q } : {}) },
 				})) as IDataObject;
 				return { items: (response.items as IDataObject[]) || [], hasMore: Boolean(response.hasMore) };
 			},
 			{ returnAll, limit },
 		);
 		if (truncated) reportTruncation(ctx, i, Boolean(listOptions.allowTruncated), items.length);
-		return items;
+		if (!listOptions.fetchFullRecords) return items;
+		const full: IDataObject[] = [];
+		for (const item of items) {
+			if (item.id === undefined || item.id === null) {
+				full.push(item);
+				continue;
+			}
+			full.push((await ctx.request({ method: 'GET', url: refUrl(String(item.id)) })) as IDataObject);
+		}
+		return full;
 	}
 
 	if (operation === 'create') {
@@ -892,6 +1043,7 @@ async function executeRecord(ctx: OperationContext, operation: string, i: number
 				{
 					method: 'PUT',
 					url: `${suiteTalkBase}/record/v1/${buildUpsertPath(recordType, externalId, typeVersion)}`,
+					qs: writeQs,
 					body,
 					headers: { 'Content-Type': 'application/json' },
 					returnFullResponse: true,
@@ -905,6 +1057,7 @@ async function executeRecord(ctx: OperationContext, operation: string, i: number
 			{
 				method: 'POST',
 				url: recordUrl,
+				...(isV2 ? { qs: writeQs } : {}),
 				body,
 				headers: { 'Content-Type': 'application/json' },
 				...(isV2 ? { returnFullResponse: true } : {}),
@@ -922,6 +1075,7 @@ async function executeRecord(ctx: OperationContext, operation: string, i: number
 			{
 				method: 'PATCH',
 				url: refUrl(recordId),
+				...(isV2 ? { qs: writeQs } : {}),
 				body,
 				headers: { 'Content-Type': 'application/json' },
 				...(isV2 ? { returnFullResponse: true } : {}),
@@ -939,12 +1093,40 @@ async function executeRecord(ctx: OperationContext, operation: string, i: number
 		const response = await ctx.request({
 			method: 'PUT',
 			url: `${suiteTalkBase}/record/v1/${buildUpsertPath(recordType, externalIdValue, typeVersion, externalIdField)}`,
+			...(isV2 ? { qs: writeQs } : {}),
 			body,
 			headers: { 'Content-Type': 'application/json' },
 			...(isV2 ? { returnFullResponse: true } : {}),
 		});
 		if (!isV2) return response ? [response as IDataObject] : [];
 		return await finishWrite(response);
+	}
+
+	if (operation === 'transform' && isV2) {
+		const recordId = requireParameter(ctx, 'recordId', 'Record ID', i);
+		const targetType = requireParameter(ctx, 'targetRecordType', 'Target Record Type', i);
+		const body = jsonParameter(ctx, 'fields.jsonFields', 'Fields', i);
+		// Creates a record: never retried on 5xx / network errors.
+		const response = await ctx.request(
+			{
+				method: 'POST',
+				url: `${suiteTalkBase}/record/v1/${buildTransformPath(recordType, recordId, targetType)}`,
+				body,
+				headers: { 'Content-Type': 'application/json' },
+				returnFullResponse: true,
+			},
+			false,
+		);
+		const result = buildWriteResult(response);
+		if (writeOptions.returnFullRecord && result.id) {
+			return [
+				(await ctx.request({
+					method: 'GET',
+					url: `${suiteTalkBase}/record/v1/${targetType}/${encodeRecordRef(String(result.id))}`,
+				})) as IDataObject,
+			];
+		}
+		return [result];
 	}
 
 	if (operation === 'delete') {
