@@ -2,6 +2,42 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.1.0] - Unreleased
+
+Both nodes are now versioned. Existing nodes stay on version 1 and keep their behaviour; new nodes are version 2. Changes marked (v2) apply to version 2 only. Items that depend on NetSuite behaviour not yet checked against a live account are listed in `VERIFY_IN_SANDBOX.md`.
+
+### Fixed
+- **Create / Update / Create or Update output nothing** (v2) — NetSuite answers 204 with a `Location` header and no body. The node now outputs `{ success, id, location }`, or the full record with **Return Full Record**.
+- **Create or Update URL** (v2) — uses `PUT /record/v1/{type}/eid:{value}` with the value URL-encoded. The External ID Field parameter is gone in v2.
+- **JSON fields set by an expression** — `Fields` and the Restlet body accept an object as well as text; invalid JSON names the item.
+- **Limits above 1000** — pages of up to 1000 rows are requested until the limit is reached (SuiteQL in both versions, Get Many in v2). (v2) Hitting the 500-page safety cap with more data left is an error unless **Allow Truncated Results** is on.
+- **pairedItem** — every output item, including continue-on-fail errors, links back to its input item.
+- **Trigger "Record Updated" missed records** (v2) — records created after one poll and edited before the next were never emitted. Updated now means modified since the last poll and after creation.
+- **Trigger on transactions** (v2) — salesOrder, invoice, vendorBill and 13 other transaction types poll the SuiteQL `transaction` table by type code with `createddate`.
+- **Account ID with spaces** — trimmed in URLs, the token URL and the credential test.
+- **Private key in errors** — a JWT signing failure no longer echoes the start of the key.
+
+### Added
+- **Retries** — HTTP 429 and NetSuite concurrency errors are retried with `Retry-After` or exponential back-off; 502/503/504 and network errors only for requests that are safe to repeat. Record creates and Restlet POSTs are never repeated after a timeout. **Max Retries** option (v2).
+- **Idempotent create** (v2) — optional **External ID** on Create sends an upsert to `eid:{value}`, which is safe to retry.
+- **Record > Transform** (v2), **Filter (q)** and **Fetch Full Records** on Get Many (v2), **Replace Sublists** and **Replace Selected Fields** on writes (v2).
+- **SuiteQL Convert Types** (v2); `links` is removed from SuiteQL rows (v2).
+- **Restlet script and deployment IDs as text** (v2), e.g. `customscript_x`.
+- **Trigger event Record Deleted** (v2), from the SuiteQL `deletedrecord` table.
+- **Certificate resource** (v2, experimental) — list and revoke the integration's certificates.
+- **Automatic certificate rotation** (experimental, off by default) in the credential. See the README for when not to use it.
+- `SECURITY.md`, issue templates, Dependabot, a sandbox smoke-test workflow, and a write round trip in `scripts/smoke-test.mjs` (`NS_SMOKE_WRITE=1`).
+
+### Changed
+- Error messages read NetSuite error bodies from every error shape n8n produces; 401/403 messages carry a plain setup hint and no links.
+- One promotional hint remains (Restlet resource, before execution).
+- Trigger (v2) no longer adds `_triggerMeta` to every item; the per-poll query is logged at debug level.
+- The package no longer ships `tsconfig.tsbuildinfo` or a duplicate dark icon, and declares `engines.node`.
+- The publish workflow runs strict lint, build and tests before releasing, checks the tag against `package.json`, and skips versions already on npm.
+
+### Notes
+- 1.0.0 was published manually, without npm provenance; the earlier README claim that it was signed was wrong.
+
 ## [1.0.0] - 2026-10-17
 
 Package renamed from `n8n-nodes-netsuite-v2` to `@invoqtech/n8n-nodes-netsuite`, now maintained by InvoQ Technologies. Existing workflows must swap their nodes; see "Migrating from n8n-nodes-netsuite-v2" in the README.
@@ -20,7 +56,7 @@ Package renamed from `n8n-nodes-netsuite-v2` to `@invoqtech/n8n-nodes-netsuite`,
 - **Branding** — author, links, hints and error help now point to InvoQ Technologies (invoqtech.com).
 
 ### Added
-- GitHub Actions workflows: CI (lint, build, tests) and tag-triggered publishing with npm provenance.
+- GitHub Actions workflows: CI (lint, build, tests) and tag-triggered publishing with npm provenance (the 1.0.0 publish itself was done manually).
 - Unit tests for the trigger watermark logic (`npm test`).
 
 ## [0.3.0] - 2026-03-18

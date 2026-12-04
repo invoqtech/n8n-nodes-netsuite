@@ -11,6 +11,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -21,7 +24,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 'lts/*'
+          node-version-file: '.nvmrc'
           cache: 'npm'
 
       - name: Install dependencies
@@ -30,8 +33,18 @@ jobs:
       - name: Run lint
         run: 'npm run lint'
 
+      # package.json sets "strict": true under "n8n", so lint also verifies the
+      # eslint config is the unmodified n8n default (required for verification).
+      - name: Check strict mode is on
+        run: node -e "if (require('./package.json').n8n?.strict !== true) { console.error('n8n.strict must be true'); process.exit(1) }"
+
       - name: Run build
         run: 'npm run build'
 
       - name: Run tests
         run: 'npm test'
+
+      - name: Check package contents
+        run: |
+          npm pack --dry-run 2>&1 | tee pack.txt
+          if grep -q 'tsbuildinfo' pack.txt; then echo 'tsbuildinfo must not be published'; exit 1; fi

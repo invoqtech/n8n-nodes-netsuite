@@ -1,0 +1,19 @@
+name: Feature request
+description: Suggest an operation, option or improvement
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The NetSuite records or APIs involved and the workflow you want to build.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like the node to do?
+  - type: textarea
+    id: workaround
+    attributes:
+      label: Current workaround, if any

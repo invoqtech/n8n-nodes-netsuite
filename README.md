@@ -1,589 +1,283 @@
 # NetSuite for n8n — by InvoQ Technologies
 
 [![npm version](https://img.shields.io/npm/v/@invoqtech/n8n-nodes-netsuite.svg)](https://www.npmjs.com/package/@invoqtech/n8n-nodes-netsuite)
-[![npm downloads](https://img.shields.io/npm/dm/@invoqtech/n8n-nodes-netsuite.svg)](https://www.npmjs.com/package/@invoqtech/n8n-nodes-netsuite)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![n8n community node](https://img.shields.io/badge/n8n-community%20node-ff6d5a.svg)](https://docs.n8n.io/integrations/community-nodes/)
-[![Built by InvoQ](https://img.shields.io/badge/Built%20by-InvoQ%20Technologies-0077B5.svg)](https://invoqtech.com/?utm_source=github&utm_medium=readme)
 
-**Production-grade Oracle NetSuite for n8n**, built and maintained by **[InvoQ Technologies](https://invoqtech.com/?utm_source=github&utm_medium=readme)** — NetSuite architects behind 100+ implementations. It connects to the NetSuite REST API with **OAuth 2.0 Client Credentials with Certificate** (machine-to-machine, JWT PS256): no browser logins and no refresh tokens to renew.
+Oracle NetSuite for n8n, maintained by **[InvoQ Technologies](https://invoqtech.com/?utm_source=github&utm_medium=readme)**. It talks to the NetSuite REST API with **OAuth 2.0 Client Credentials (certificate, machine-to-machine)**: no browser login and no refresh token to renew.
 
-**REST records · SuiteQL · RESTlets · Polling triggers · AI Agent tool**
+**REST records · SuiteQL · RESTlets · Polling trigger · AI Agent tool**
 
-> **Moving from `n8n-nodes-netsuite-v2`?** This is the same connector under its new name. See [Migrating from n8n-nodes-netsuite-v2](#migrating-from-n8n-nodes-netsuite-v2).
-
----
-
-## Why This Node?
-
-Standard NetSuite integrations in n8n rely on OAuth 2.0 Authorization Code flow, which requires a browser-based login, manual token refresh, and session management. This creates fragile automations that break when tokens expire or when running in headless environments.
-
-This node was built to solve three specific production bottlenecks:
-
-### Fully Automated M2M Authentication
-
-OAuth 2.0 Client Credentials with Certificate eliminates all user interaction. The node constructs a JWT, signs it with PS256 (RSASSA-PSS + SHA-256), and exchanges it for an access token - entirely in the background. Tokens are cached per credential and automatically refreshed with a 5-minute safety buffer before expiry. No browser sessions. No token expiry surprises. No manual intervention.
-
-### Robust Certificate Handling
-
-Real-world NetSuite certificate integrations frequently fail on PEM format edge cases - especially when private keys are pasted through web UIs, environment variables, or secret managers. This node normalizes every variant automatically:
-
-- Standard multi-line PEM with proper 64-character line breaks
-- Single-line keys with escaped `\n` characters
-- Raw base64 content without BEGIN/END headers
-- Keys with `PRIVATE KEY`, `RSA PRIVATE KEY`, or `EC PRIVATE KEY` headers
-
-### Enterprise API Coverage with Automatic Pagination
-
-SuiteQL queries and REST Record listings automatically paginate through all results when "Return All" is enabled. NetSuite's structured error responses (`o:errorDetails`, `o:errorCode`) are parsed and surfaced as readable messages instead of raw HTTP errors.
+> Moving from `n8n-nodes-netsuite-v2`? See [Migrating](#migrating).
 
 ---
 
-## Enterprise Features
+## Contents
 
-### REST Record Operations
+- [What's new in 1.1.0](#whats-new-in-110)
+- [Installation](#installation)
+- [NetSuite setup](#netsuite-setup)
+- [Credential](#credential)
+- [NetSuite node](#netsuite-node)
+- [NetSuite Trigger](#netsuite-trigger)
+- [Retries and errors](#retries-and-errors)
+- [How authentication works](#how-authentication-works)
+- [Certificate rotation (experimental)](#certificate-rotation-experimental)
+- [Troubleshooting](#troubleshooting)
+- [Migrating](#migrating)
 
-Full CRUD operations on any NetSuite record type via the SuiteTalk REST API.
+---
 
-| Operation | Method | Description |
-|-----------|--------|-------------|
-| **Create** | POST | Create a record with a JSON body |
-| **Get** | GET | Retrieve a single record by internal ID |
-| **Get Many** | GET | List records with filtering, field selection, and sub-resource expansion |
-| **Update** | PATCH | Partial update - only the fields you include are modified |
-| **Upsert** | PUT | Create or update a record by external ID - ideal for syncing data from external systems |
-| **Delete** | DELETE | Remove a record by internal ID |
+## What's new in 1.1.0
 
-**Dynamic Record Types** - The record type dropdown is populated automatically from NetSuite's metadata catalog (`/services/rest/record/v1/metadata-catalog`). If the catalog is unavailable, the node falls back to 20 common record types including Customer, Contact, Invoice, Sales Order, Purchase Order, Journal Entry, and more.
+Both nodes now have a **version 2**. New nodes are created as version 2; nodes already in your workflows stay on version 1 and behave as before. To move a node to version 2, add a new NetSuite node and copy the parameters over.
 
-**Get Many Pagination** - Enable "Return All" to automatically follow NetSuite's `rel:next` pagination links until all records are retrieved. When disabled, a single page of results is returned up to the configured limit.
+| Area | Version 1 | Version 2 |
+|---|---|---|
+| Create / Update / Create or Update output | Nothing (NetSuite answers 204 with no body) | `{ success, id, location }`, or the full record |
+| Create or Update URL | `/{type}/{field}={value}` | `/{type}/eid:{value}` (NetSuite's external ID form) |
+| Record Get Many with a limit above 1000 | NetSuite error | Pages of 1000 until the limit is reached |
+| More rows than the 500-page safety cap | Silently truncated | Error, unless **Allow Truncated Results** is on |
+| SuiteQL rows | Include `links` | `links` removed; optional **Convert Types** |
+| Restlet Script / Deploy ID | Numbers | Text: `customscript_…` / `customdeploy_…` or numbers |
+| Trigger "Record Updated" | Missed records created after one poll and edited before the next | Any record modified after it was created |
+| Trigger on transactions (salesOrder, invoice, …) | Queried a table named after the REST record, which SuiteQL does not have | Queries `transaction` with the right type code |
+| Trigger output | `_triggerMeta` on every item | Only on the manual-test placeholder |
 
-**Additional Options:**
+Also new in version 2: Record **Transform**, **External ID** on Create (safe retries), **Filter (q)** and **Fetch Full Records** on Get Many, **Replace Sublists** / **Replace Selected Fields**, trigger event **Record Deleted**, resource **Certificate**, and **Max Retries**.
 
-| Option | Available On | Type | Description |
-|--------|-------------|------|-------------|
-| **Fields** | Get | String | Comma-separated list of field names to return (reduces payload size) |
-| **Expand Sub-Resources** | Get | Boolean | Include sublists and line items in the response |
+Fixed in both versions: automatic retries on NetSuite concurrency limits, JSON fields filled by an expression (`{{ $json }}`), SuiteQL limits above 1000, account IDs with stray spaces, `pairedItem` on every output item, and no private-key text in signing errors.
 
-> **Tip:** Need to filter records or select specific fields? Use the **SuiteQL** resource — it supports full SQL-like queries with WHERE clauses, JOINs, and field selection.
-
-### SuiteQL
-
-Execute SQL-like queries against your NetSuite data using Oracle's SuiteQL syntax.
-
-- **Query Templates** - Start with built-in templates for common queries (Active Customers, Recent Sales Orders, Open Invoices, Inventory Levels, Employee Directory, Vendor Bills) or write your own
-- **Automatic Pagination** - When "Return All" is enabled, the node paginates through results using NetSuite's `hasMore` flag and offset-based pagination
-- **Configurable Limit** - When "Return All" is disabled, returns up to the specified limit (default: 1000)
-- **Transient Preferences** - Requests include the `Prefer: transient` header for optimized response handling
-
-### Restlet Operations
-
-Call custom SuiteScript Restlet deployments with full HTTP method support.
-
-| Method | Body | Use Case |
-|--------|------|----------|
-| **GET** | No | Retrieve data from a custom endpoint |
-| **POST** | JSON | Submit data or trigger server-side logic |
-| **PUT** | JSON | Update resources via a custom endpoint |
-| **DELETE** | No | Remove resources via a custom endpoint |
-
-Each request requires a **Script ID** and **Deploy ID**. Additional query string parameters can be passed as key-value pairs. The Restlet URL is constructed as:
-
-```
-https://{accountId}.restlets.api.netsuite.com/app/site/hosting/restlet.nl?script={scriptId}&deploy={deployId}
-```
-
-### Platform Capabilities
-
-- **Token Caching** - Access tokens are cached per `accountId:consumerKey` pair in a module-level store. Tokens are reused across workflow executions within the same n8n process and refreshed automatically 5 minutes before expiry.
-- **PEM Normalization** - Handles four input variants (multi-line, escaped newlines, single-line, raw base64) and rebuilds the key with proper 64-character line formatting.
-- **Structured Error Parsing** - NetSuite REST API error responses are parsed to extract `o:errorDetails` and `o:errorCode` fields, providing specific error codes and messages instead of generic HTTP status text.
-- **Native Token Exchange** - The JWT-to-token exchange uses Node.js native `https` instead of n8n's HTTP request helper, avoiding URL encoding issues with the `client_assertion` parameter.
-
-### Polling Triggers
-
-The **NetSuite Trigger** node monitors your NetSuite data for changes and starts workflows automatically. It uses SuiteQL to poll for records that have been created or modified since the last check.
-
-| Event | Behavior |
-|-------|----------|
-| **Record Created** | Triggers when new records are created (uses `datecreated` field) |
-| **Record Updated** | Triggers when existing records are modified, excluding newly created records |
-| **Record Created or Updated** | Triggers on any change (uses `lastmodifieddate` field) |
-
-**Key capabilities:**
-- **Dynamic record type dropdown** - Same metadata catalog integration as the main node
-- **Configurable date fields** - Override `datecreated` and `lastmodifieddate` for custom records that use different field names
-- **Additional filters** - Narrow polling scope with SuiteQL WHERE clause fragments (e.g., `AND subsidiary = 1`)
-- **Field selection** - Return only the fields you need instead of `SELECT *`
-- **Automatic pagination** - Handles large result sets across multiple pages
-- **Structured error handling** - NetSuite error codes are parsed and surfaced clearly
-
-> **Polling interval:** Configured in the n8n workflow settings (default: every minute). The trigger establishes a baseline on first activation and only fires for records changed after that point.
+Some NetSuite behaviour used by 1.1.0 could not be checked against a live account. [VERIFY_IN_SANDBOX.md](VERIFY_IN_SANDBOX.md) lists each item with a manual check.
 
 ---
 
 ## Installation
 
-### Community Nodes (Recommended)
+In n8n: **Settings > Community Nodes > Install**, enter `@invoqtech/n8n-nodes-netsuite`.
 
-1. In n8n, go to **Settings > Community Nodes**
-2. Enter `@invoqtech/n8n-nodes-netsuite`
-3. Click **Install**
-4. Restart n8n if prompted
-
-### Manual Installation
-
-```bash
-cd ~/.n8n/custom
-npm install @invoqtech/n8n-nodes-netsuite
-```
-
-Then restart n8n.
-
-> **Compatibility:** Requires n8n with `n8n-workflow` >= 2.12.0.
+Self-hosted without the UI: run `npm install @invoqtech/n8n-nodes-netsuite` in `~/.n8n/custom`, then restart n8n.
 
 ---
 
-## Quick Start
+## NetSuite setup
 
-1. **Install** the node via Settings > Community Nodes > `@invoqtech/n8n-nodes-netsuite`
-2. **Configure credentials** — follow the [NetSuite Setup](#netsuite-setup---prerequisites) below to create an M2M integration and certificate
-3. **Create your first workflow** — drag the NetSuite node onto the canvas, select Resource: SuiteQL, pick "Active Customers" template, and execute
+An administrator is needed for the one-time setup only; the integration itself should run under a restricted role.
 
-That's it — you'll see your NetSuite customer list in under 5 minutes.
+1. **Integration record.** Setup > Integration > Manage Integrations > New. Enable **Client Credentials (Machine to Machine) Grant**, leave the other grants off, save, and copy the **Consumer Key**. The consumer secret is not used.
+2. **Key pair and certificate.**
+   ```bash
+   openssl req -new -x509 -newkey rsa:4096 -nodes -sha256 -days 730 \
+     -keyout private.pem -out public.pem -subj "/CN=n8n NetSuite"
+   ```
+   Keep `private.pem` secret and never commit it.
+3. **Certificate mapping.** Setup > Integration > OAuth 2.0 Client Credentials (M2M) Setup > Create New. Choose the entity (user), the role from step 4 and the integration, upload `public.pem`, save, and copy the **Certificate ID**.
+4. **Role (least privilege).** Create a dedicated role rather than using Administrator, and give it only what your workflows use:
 
----
+   | Needed for | Permission |
+   |---|---|
+   | Everything | Setup > **Log in using OAuth 2.0 Access Tokens** |
+   | Records and SuiteQL | Setup > **REST Web Services** |
+   | Each record type you read or write | That record's permission (for example Lists > Customers, Transactions > Sales Order) at View, Create or Edit as needed |
+   | Restlets | The role listed in the script deployment's **Audience** |
+   | Certificate resource and rotation | Setup > **Manage own OAuth 2.0 Client Credentials certificates** |
 
-## NetSuite Setup - Prerequisites
-
-Before configuring the node in n8n, complete the following steps in your NetSuite account. Administrator access is required for initial setup.
-
-### Step 1: Create an Integration Record
-
-Navigate to **Setup > Integration > Manage Integrations > New**.
-
-| Setting | Value |
-|---------|-------|
-| Name | e.g., "n8n Automation" |
-| Client Credentials (M2M) Grant | **Enabled** |
-| Authorization Code Grant | Disable (not used) |
-| Token-Based Authentication | Not required |
-
-Click **Save**, then **copy the Consumer Key**. The Consumer Secret is not used in the M2M flow.
-
-### Step 2: Generate a Certificate Key Pair
-
-Generate an RSA key pair using OpenSSL (4096-bit recommended):
-
-```bash
-# Generate private key
-openssl genrsa -out private.pem 4096
-
-# Generate public certificate (valid for 365 days)
-openssl req -new -x509 -key private.pem -out public.pem -days 365
-```
-
-> **Security:** Keep `private.pem` secure. Its contents will be pasted into the n8n credential form. Never commit private keys to version control.
-
-### Step 3: Configure OAuth 2.0 Client Credentials Mapping
-
-Navigate to **Setup > Integration > OAuth 2.0 Client Credentials (M2M) Setup** and click **Create New**.
-
-| Field | Description |
-|-------|-------------|
-| **Entity** | The user or employee associated with API calls |
-| **Role** | The role that determines API permissions (see Step 4) |
-| **Integration** | The integration record created in Step 1 |
-
-Upload the **public certificate** (`public.pem`) from Step 2, then click **Save**.
-
-**Copy the Certificate ID** - this is the `kid` value used in the JWT header for token signing.
-
-### Step 4: Configure Role Permissions
-
-The role selected in Step 3 must have the following permissions based on which resources you plan to use:
-
-| Resource | Required Permission | Navigation Path |
-|----------|---------------------|-----------------|
-| REST Records (SuiteTalk) | REST Web Services | Setup > REST Web Services |
-| SuiteQL | SuiteAnalytics Workbook | Reports > SuiteAnalytics Workbook |
-| Restlets | SuiteScript | Setup > SuiteScript |
-| All Resources | Log in using Access Tokens | Setup > Log in using Access Tokens |
-
-> **Tip:** For initial testing, use the **Administrator** role. For production, create a custom role with only the minimum required permissions.
-
-### Step 5: Find Your Account ID
-
-Navigate to **Setup > Company > Company Information**. Your Account ID is displayed at the top of the page.
-
-- Production accounts: `1234567`
-- Sandbox accounts: `1234567_SB1`
-
-The node automatically normalizes the Account ID for API URLs (converts to lowercase and replaces underscores with hyphens).
+   Restrict the role to the subsidiaries the integration should see.
+5. **Account ID.** Setup > Company > Company Information, for example `1234567`, or `1234567_SB1` for a sandbox.
 
 ---
 
-## Credential Configuration
+## Credential
 
-When creating a new **NetSuite Client Credentials (Certificate) API** credential in n8n, fill in the following fields:
+**NetSuite Client Credentials (Certificate) API**
 
-| Field | Description | Where to Find |
-|-------|-------------|---------------|
-| **Account ID** | Your NetSuite Account ID | Setup > Company > Company Information |
-| **Consumer Key** | Integration consumer key | Integration Record (Step 1) |
-| **Certificate ID** | Certificate ID (JWT `kid` claim) | M2M Setup page (Step 3) |
-| **Certificate Private Key (PEM)** | Full contents of your private key file | `private.pem` from Step 2 |
+| Field | Value |
+|---|---|
+| Account ID | `1234567` or `1234567_SB1`. Case, `_`/`-` and surrounding spaces are normalised. |
+| Consumer Key | From the integration record |
+| Certificate ID | From the M2M setup page |
+| Certificate Private Key (PEM) | The whole `private.pem`. Escaped `\n`, single-line and header-less keys are accepted. |
 
-### Private Key Format
-
-Paste the **entire** contents of your `private.pem` file, including the `-----BEGIN PRIVATE KEY-----` and `-----END PRIVATE KEY-----` lines.
-
-The node handles multiple formats automatically:
-
-- Standard multi-line PEM
-- Single-line with escaped `\n` characters
-- Raw base64 without headers
-- Keys with `PRIVATE KEY`, `RSA PRIVATE KEY`, or `EC PRIVATE KEY` headers
-
-### Testing the Connection
-
-Click **Test** in the n8n credential form to verify the connection. The test performs a full authentication cycle (JWT creation, token exchange) and calls `GET /services/rest/record/v1/metadata-catalog` with the `Prefer: transient` header. If the test passes, all four credential fields are valid and the certificate is correctly mapped in NetSuite.
+**Test** signs a JWT, exchanges it for a token and reads `metadata-catalog?select=customer`.
 
 ---
 
-## Usage
+## NetSuite node
 
-### Record Operations
+### Record
 
-Select **Resource: Record** to perform CRUD operations on NetSuite records.
+| Operation | Request | Notes |
+|---|---|---|
+| Create | `POST /record/v1/{type}` | With **External ID** (v2): `PUT /record/v1/{type}/eid:{value}` |
+| Create or Update | `PUT /record/v1/{type}/eid:{value}` | Updates the record with that external ID, or creates it |
+| Get | `GET /record/v1/{type}/{id}` | Options: Fields, Expand Sub-Resources |
+| Get Many | `GET /record/v1/{type}` | Returns IDs and links only unless **Fetch Full Records** is on; **Filter (q)** such as `email START_WITH "a"` |
+| Update | `PATCH /record/v1/{type}/{id}` | Only the fields you send change |
+| Transform (v2) | `POST /record/v1/{type}/{id}/!transform/{target}` | For example salesOrder to itemFulfillment or invoice |
+| Delete | `DELETE /record/v1/{type}/{id}` | |
 
-#### Create a Record
+Record bodies go in **Fields > JSON Fields**, as text or as an expression such as `{{ $json.salesOrder }}`.
 
-Select **Operation: Create**, choose the record type, and provide a JSON body:
+**Writes return the ID.** NetSuite answers a write with HTTP 204 and a `Location` header. Version 2 outputs `{ "success": true, "id": "647", "location": "https://…/salesOrder/647" }`. Turn on **Return Full Record** to get the saved record instead.
+
+**Idempotent create (recommended for transactions).** Set **External ID** on Create, for example the web shop's order number. The node then creates the record with `PUT …/eid:{value}`: if the request times out and is sent again, NetSuite finds the record created the first time instead of creating a second sales order or payment. A Create without an external ID is never retried after a timeout or 5xx.
+
+**Sales order with lines** (record type `salesOrder`, External ID `SHOP-1001`):
 
 ```json
 {
-  "companyname": "Acme Corp",
-  "email": "contact@acme.com",
-  "subsidiary": { "id": "1" }
-}
-```
-
-#### Get a Record
-
-Select **Operation: Get**, choose the record type, and enter the **Record ID** (internal ID).
-
-Use **Additional Options** to control the response:
-- **Fields**: `companyname,email,phone` - return only specific fields
-- **Expand Sub-Resources**: include sublists and line items in the response
-
-#### Get Many Records
-
-Select **Operation: Get Many** and choose the record type.
-
-- Enable **Return All** to automatically paginate through all matching records
-- Set a **Limit** when Return All is disabled to control the page size
-- For filtering or field selection, use the **SuiteQL** resource which supports full SQL-like WHERE clauses
-
-#### Update a Record
-
-Select **Operation: Update**, choose the record type, enter the **Record ID**, and provide the fields to update:
-
-```json
-{
-  "email": "new-email@acme.com",
-  "phone": "555-0100"
-}
-```
-
-The update uses HTTP PATCH - only the fields you include will be modified.
-
-#### Delete a Record
-
-Select **Operation: Delete**, choose the record type, and enter the **Record ID**.
-
-### SuiteQL Queries
-
-Select **Resource: SuiteQL** and **Operation: Execute**.
-
-Enter your query using SuiteQL syntax:
-
-```sql
-SELECT id, companyname, email
-FROM customer
-WHERE isinactive = 'F'
-```
-
-SuiteQL supports JOIN operations for cross-table queries:
-
-```sql
-SELECT t.tranid, t.trandate, c.companyname
-FROM transaction t
-JOIN customer c ON t.entity = c.id
-WHERE t.type = 'SalesOrd'
-```
-
-**Options:**
-- **Return All** - When enabled, automatically paginates through all results using offset-based pagination. When disabled, returns up to the specified Limit.
-- **Limit** - Maximum number of results per page (default: 1000). Only visible when Return All is disabled.
-
-### Restlet Operations
-
-Select **Resource: Restlet** to call custom SuiteScript Restlet deployments.
-
-| Field | Description |
-|-------|-------------|
-| **Script ID** | The numeric script ID of the Restlet deployment |
-| **Deploy ID** | The deployment ID (default: `1`) |
-| **Operation** | HTTP method: GET, POST, PUT, or DELETE |
-| **Body (JSON)** | Request body for POST and PUT operations |
-| **Additional Parameters** | Extra query string parameters (key-value pairs) |
-
-Example POST body for a custom Restlet:
-
-```json
-{
-  "action": "createRecord",
-  "recordType": "customrecord_project",
-  "values": {
-    "name": "New Project",
-    "custrecord_status": "1"
+  "entity": { "id": "1234" },
+  "subsidiary": { "id": "1" },
+  "trandate": "2026-12-04",
+  "memo": "Web order 1001",
+  "item": {
+    "items": [
+      { "item": { "id": "56" }, "quantity": 2, "rate": 19.5 },
+      { "item": { "id": "78" }, "quantity": 1 }
+    ]
   }
 }
 ```
 
-### Trigger Setup
+Replace the internal IDs with ones from your account. On Update, sent lines are merged with existing ones; set **Replace Sublists** to `item` to make the request's lines the only lines.
 
-Add a **NetSuite Trigger** node as the first node in your workflow.
+### SuiteQL
 
-1. Select the **Record Type** to monitor (e.g., Customer, Sales Order, Invoice)
-2. Choose the **Event** type: Created, Updated, or Created or Updated
-3. Optionally specify **Return Fields** (e.g., `id, companyname, email`) to reduce payload size
-4. Optionally add **Additional Filters** to narrow the scope (e.g., `AND subsidiary = 1`)
+Write a query or start from a template (active customers, open invoices, recent sales orders and vendor bills, inventory levels, employees). With **Return All**, end the query with `ORDER BY` (for example `ORDER BY t.id`) so pages cannot overlap.
 
-The trigger polls NetSuite at the interval configured in your workflow settings. On first activation, it records the current timestamp as a baseline - only records changed after activation will trigger the workflow.
-
-#### Upsert a Record
-
-Select **Operation: Create or Update** (upsert), choose the record type, specify the **External ID Field** (default: `externalid`) and its **Value**, then provide the fields:
-
-```json
-{
-  "companyname": "Acme Corp",
-  "email": "contact@acme.com",
-  "subsidiary": { "id": "1" }
-}
+```sql
+SELECT t.id, t.tranid, t.trandate, c.companyname
+FROM transaction t JOIN customer c ON t.entity = c.id
+WHERE t.type = 'SalesOrd' AND t.trandate >= SYSDATE - 7
+ORDER BY t.id
 ```
 
-If a record with the given external ID exists, it will be updated. Otherwise, a new record is created. This is ideal for syncing data from external systems.
+SuiteQL returns every value as text. **Convert Types** (v2) turns `T`/`F` into booleans and plain decimals into numbers; values with leading zeros, such as account numbers, stay text.
+
+### Restlet
+
+Choose the HTTP method, the **Script ID** and **Deploy ID**, a JSON body for POST and PUT, and extra query parameters. In version 2 the IDs can be the script IDs (`customscript_my_restlet` / `customdeploy_my_restlet`), which stay the same between sandbox and production, or the numeric IDs.
+
+### Certificate (v2, experimental)
+
+**Get Many** lists this integration's certificates; combine it with a Schedule trigger to alert before one expires. **Revoke** revokes one by ID and refuses the certificate the credential is using. Neither handles private keys.
 
 ---
 
-## Common Workflow Examples
+## NetSuite Trigger
 
-These are popular workflows built with this connector. For implementation help, [contact InvoQ](https://invoqtech.com/?utm_source=github&utm_medium=readme).
+Polls with SuiteQL at the interval you set and emits new or changed records.
 
-**NetSuite → Google Sheets Daily Sync**
-Schedule a daily SuiteQL query (e.g., open invoices) and write results to a Google Sheet for reporting.
+| Event | Fires when |
+|---|---|
+| Record Created | The created date is newer than the last poll |
+| Record Updated | The record was modified since the last poll, after it was created |
+| Record Created or Updated | Either |
+| Record Deleted (v2) | A row for this record type appears in the `deletedrecord` table (ID, type and name only) |
 
-**Shopify Order → NetSuite Sales Order**
-Use a Shopify trigger to capture new orders, then create NetSuite sales orders with customer lookup and item mapping.
-
-**Daily Invoice Aging Report via Email**
-Run "Open Invoices" SuiteQL template on a schedule, format as HTML table, and send via email to your finance team.
-
-**CRM Contact Sync**
-Use the polling trigger to detect new NetSuite customers, then sync to HubSpot, Salesforce, or your CRM of choice.
-
-**Inventory Alerts**
-Poll inventory levels with SuiteQL and send Slack alerts when stock falls below threshold.
+- **Transactions.** In version 2, `salesOrder`, `invoice`, `vendorBill`, `purchaseOrder`, `creditMemo`, `customerPayment`, `estimate`, `journalEntry`, `itemFulfillment`, `returnAuthorization`, `transferOrder`, `expenseReport`, `deposit`, `cashSale`, `vendorPayment` and `itemReceipt` poll `FROM transaction t WHERE t.type = '<code>'` using `createddate`. Date fields you set in Options still win.
+- **Custom records** with other date fields: set **Date Field (Created)** / **Date Field (Modified)**.
+- **Additional Filters** adds to the WHERE clause, for example `AND t.subsidiary = 1`.
+- Timestamps come from NetSuite itself, so the n8n server's time zone does not matter. Records stamped on the same second as the last poll are remembered by ID and not emitted twice.
+- On activation the trigger starts from the newest record already in NetSuite; it does not replay history. A manual test looks back **Manual Test Lookback (Hours)** from that point.
 
 ---
 
-## Professional Services & Support
+## Retries and errors
 
-This node is developed and maintained by **[InvoQ Technologies](https://invoqtech.com/?utm_source=github&utm_medium=readme)**, a NetSuite consultancy specializing in implementations, SuiteScript and SuiteQL development, integrations and n8n automation.
+Every request goes through one helper that:
 
-### Free vs Professional
+- retries **HTTP 429** and NetSuite **concurrency limit** errors (`CONCURRENCY_LIMIT_EXCEEDED`, `REQUEST_LIMIT_EXCEEDED`) for any request, waiting for `Retry-After` when NetSuite sends it, otherwise about 1 s, 2 s, 4 s … (with jitter, at most 30 s);
+- retries **502 / 503 / 504** and network errors only when repeating is safe: Get, Get Many, SuiteQL, Create or Update, Create with External ID, Delete, Restlet GET;
+- never repeats a plain Create, an Update (PATCH), a Transform or a Restlet POST/PUT/DELETE after a timeout or 5xx: the first attempt may have succeeded, and a duplicate financial transaction is worse than a failed execution.
 
-| Capability | Free (this connector) | Professional (InvoQ) |
-|---|---|---|
-| Record CRUD + Upsert | Included | — |
-| SuiteQL queries with templates | Included | — |
-| Restlet invocation (all HTTP methods) | Included | — |
-| Polling triggers | Included | — |
-| Real-time webhook triggers | — | Custom SuiteScript User Event Script deployment |
-| Bulk create/update/delete | — | Custom Restlet scripts for batch operations |
-| Line item manipulation | — | Complex transaction workflows (invoices, sales orders with lines) |
-| Multi-subsidiary configuration | — | NetSuite role, permission, and subsidiary setup |
-| Custom field mapping & data transformation | — | Integration consulting and architecture |
-
-### What We Build
-
-- **NetSuite ↔ E-commerce sync** - Real-time inventory, order, and customer sync with Shopify, WooCommerce, and custom platforms
-- **Automated invoicing & payment processing** - End-to-end order-to-cash automation with GL journal entries
-- **Multi-system ERP integration** - NetSuite as the hub connecting CRM, warehouse, and logistics systems
-- **Custom SuiteScript Restlets** - Purpose-built API endpoints for complex business logic that REST API can't handle
-- **Real-time NetSuite triggers** - User Event Scripts that push events to n8n webhooks in sub-second latency
-
-### Contact
-
-**[Book a consultation](https://invoqtech.com/?utm_source=github&utm_medium=readme)** | [avishai@invoqtech.com](mailto:avishai@invoqtech.com) | [LinkedIn](https://www.linkedin.com/in/avishaiasaf/)
+**Max Retries** (default 4, so five attempts; 0 disables) is under Request Options on the node and in the trigger's Options. NetSuite error bodies become messages such as `INVALID_FLD: Field 'foo' does not exist`.
 
 ---
 
-## How Authentication Works
+## How authentication works
 
-This section details the OAuth 2.0 Client Credentials with Certificate flow as implemented in this node.
+The credential uses n8n's `preAuthentication` hook:
 
-### JWT Construction
+1. When the stored access token is empty, or a request returns 401, n8n calls `preAuthentication`.
+2. It signs a JWT with **PS256** (header `kid` = Certificate ID; claims `iss` = Consumer Key, `scope` = `restlets`, `rest_webservices`, `aud` = token URL, one-hour expiry) and posts it to `https://{account}.suitetalk.api.netsuite.com/services/rest/auth/oauth2/v1/token` through n8n's HTTP helper, as a `client_credentials` grant with a `jwt-bearer` client assertion.
+3. n8n stores the returned access token in a hidden, expirable credential field, and `authenticate` adds `Authorization: Bearer …` to every request until the next 401.
 
-The node builds a JSON Web Token with the following structure:
+There is no in-process token cache: the token lives in n8n's credential store.
 
-**Header:**
+---
 
-```json
-{
-  "alg": "PS256",
-  "typ": "JWT",
-  "kid": "<certificateId>"
-}
-```
+## Certificate rotation (experimental)
 
-**Payload:**
+NetSuite certificates are valid for at most two years. With **Automatic Certificate Rotation** on, the credential replaces its own certificate before it expires:
 
-```json
-{
-  "iss": "<consumerKey>",
-  "scope": ["restlets", "rest_webservices"],
-  "iat": 1710000000,
-  "exp": 1710003600,
-  "aud": "https://<accountId>.suitetalk.api.netsuite.com/services/rest/auth/oauth2/v1/token"
-}
-```
+1. On a token refresh it reads the certificate's expiry from NetSuite and stores it.
+2. Within **Rotate Before Expiry (Days)**, it generates a new RSA 4096 key and self-signed certificate, uploads it with the **Role ID** and **Entity ID** of the current mapping, and requests a token with the new key. Only if that works does the credential switch to the new key. The old certificate stays valid.
+3. On the next token refresh, now running from the stored new key, it revokes the old certificate. If revoking fails it tries again next time; workflows are not affected.
 
-| Claim | Description |
-|-------|-------------|
-| `iss` | The Consumer Key from the Integration Record |
-| `scope` | Fixed scopes: `restlets` and `rest_webservices` |
-| `iat` | Issued-at timestamp (current Unix time in seconds) |
-| `exp` | Expiration timestamp (issued-at + 3600 seconds) |
-| `aud` | The token endpoint URL (also the audience) |
-| `kid` | The Certificate ID from the M2M Setup page |
+If any step fails the credential keeps using the old key. The last outcome is shown as a hint when you run Certificate > Get Many.
 
-### JWT Signing
+**Do not enable rotation when:**
 
-The JWT is signed using **PS256** (RSASSA-PSS with SHA-256):
+- **The credential's values come from n8n external secrets or expressions.** n8n cannot write the new key back to a secret store. The credential notices and does not revoke the old certificate, but the new one is left unused.
+- **The same certificate is used by another n8n instance or environment** (production and staging, a second server, a script). The old certificate is revoked after rotation and the other user stops working.
+- **You run queue mode with several workers** and cannot accept an occasional extra certificate: two workers refreshing at the same moment can each upload one, and one becomes an orphan to revoke by hand.
+- **The account is a sandbox that is refreshed from production.** A refresh wipes M2M mappings; the mapping has to be set up again after each refresh anyway.
 
-- Algorithm: `crypto.sign('sha256', signingInput, { key, padding: RSA_PKCS1_PSS_PADDING, saltLength: RSA_PSS_SALTLEN_DIGEST })`
-- The signing input is `base64url(header).base64url(payload)`
-- The signature is base64url-encoded and appended: `header.payload.signature`
+Clicking **Test** on the credential inside the renewal window can upload a certificate that is then not stored (n8n does not save test results). It is harmless but appears in the certificate list.
 
-### Token Exchange
-
-The signed JWT is exchanged for an access token via HTTP POST:
-
-```
-POST https://<accountId>.suitetalk.api.netsuite.com/services/rest/auth/oauth2/v1/token
-Content-Type: application/x-www-form-urlencoded
-
-grant_type=client_credentials
-&client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer
-&client_assertion=<signedJwt>
-```
-
-The token exchange uses Node.js native `https.request` instead of n8n's HTTP helper to avoid URL encoding issues with the `client_assertion` parameter.
-
-### Token Caching
-
-```
-Cache Key:   {accountId}:{consumerKey}
-Storage:     Module-level Map (persists across workflow executions within the same n8n process)
-Refresh:     300 seconds (5 minutes) before token expiry
-```
-
-When a cached token is still valid (more than 5 minutes until expiry), it is reused without making a new token exchange request. This minimizes API calls to the NetSuite token endpoint.
-
-### Authentication Hooks
-
-Two hooks ensure the Bearer token is attached to every outgoing request:
-
-1. **Pre-Authentication** - Runs before each `httpRequestWithAuthentication` call, exchanges credentials for a token, and stores it for the authenticate hook
-2. **Authenticate** - Injects the `Authorization: Bearer <token>` header into the request. Falls back to a direct token exchange if pre-authentication was skipped (e.g., during credential testing)
+The certificate API's response formats could not be verified; see [VERIFY_IN_SANDBOX.md](VERIFY_IN_SANDBOX.md) (item 13) before relying on rotation.
 
 ---
 
 ## Troubleshooting
 
-### Error Reference
+| Message | Likely cause |
+|---|---|
+| `JWT signing failed (PS256). No PEM header was found…` | The private key field does not hold a PEM private key |
+| `Token exchange failed (HTTP 400)` | Consumer Key, Certificate ID and private key do not belong together, or the mapping is inactive |
+| `Token exchange failed (HTTP 401)` | M2M grant disabled on the integration, or mapping revoked |
+| `… The role mapped to this certificate is missing a permission…` (403) | Add the permission from [NetSuite setup](#netsuite-setup) |
+| `Pagination stopped at the 500-page safety limit…` | Narrow the query or set a Limit, or turn on Allow Truncated Results |
+| A version 1 trigger never fires on a transaction type | Use a version 2 trigger, which polls the `transaction` table |
 
-| Error Message | Cause | Solution |
-|---------------|-------|----------|
-| **NetSuite credential error: Account ID is empty** | Account ID field not filled in | Enter your Account ID from Setup > Company > Company Information |
-| **NetSuite credential error: Consumer Key is empty** | Consumer Key field not filled in | Enter the Consumer Key from the Integration Record |
-| **NetSuite credential error: Certificate ID is empty** | Certificate ID field not filled in | Enter the Certificate ID from the M2M Setup page |
-| **NetSuite credential error: Certificate Private Key is empty** | Private Key field not filled in | Paste the full contents of your `private.pem` file |
-| **JWT signing failed (PS256)** | Invalid PEM format or unsupported key type | Verify the key is RSA. Run `openssl rsa -check -in private.pem` to validate. Ensure the full PEM content including BEGIN/END lines is pasted. |
-| **Token exchange failed (HTTP 400)** | Mismatched credentials or key pair | Verify the Consumer Key matches the Integration Record. Verify the Certificate ID from M2M Setup. Ensure the private key corresponds to the uploaded public certificate. |
-| **Token exchange failed (HTTP 401)** | M2M grant not enabled or mapping inactive | Verify the Integration Record has "Client Credentials (M2M) Grant" enabled. Verify the M2M Setup mapping is active. |
-| **Token exchange network error** | DNS resolution failure or network issue | Check the Account ID format. Verify network connectivity to `*.suitetalk.api.netsuite.com`. |
-| **Token response is not valid JSON** | Unexpected response from token endpoint | The NetSuite token endpoint may be temporarily unavailable. Retry after a few minutes. |
-| **Token response missing access_token** | Token endpoint returned an unexpected payload | Verify the M2M Setup is complete and active. Check that the Integration Record is not disabled. |
-| **HTTP 403 on API calls** | Insufficient role permissions | Add the required permissions to the role mapped in M2M Setup (see Step 4 in Prerequisites). |
-
-### Debugging Steps
-
-1. **Start with the credential test** - Click "Test" in the n8n credential form. The error message indicates exactly which step failed: input validation, JWT signing, token exchange, or the API call itself.
-
-2. **Verify the key pair matches** - The private key pasted into n8n must correspond to the public certificate uploaded to NetSuite. Both must be generated from the same OpenSSL key pair.
-
-3. **Check the M2M Setup status** - Navigate to Setup > Integration > OAuth 2.0 Client Credentials (M2M) Setup in NetSuite and confirm your mapping shows as active.
-
-4. **Sandbox accounts** - If using a sandbox, your Account ID includes `_SB1` (or similar suffix). The node normalizes this automatically - no manual formatting required.
+`scripts/smoke-test.mjs` checks a sandbox without n8n.
 
 ---
 
-## What's New in 1.0.0
+## Migrating
 
-- **New home** — published as `@invoqtech/n8n-nodes-netsuite`, maintained by InvoQ Technologies at [github.com/invoqtech/n8n-nodes-netsuite](https://github.com/invoqtech/n8n-nodes-netsuite)
-- **Trigger reliability** — the polling trigger now tracks NetSuite's own timestamps, so it no longer misses or repeats records when the n8n server and the NetSuite user are in different time zones
-- **Stable paging** — SuiteQL pages in the trigger are ordered, so large result sets no longer overlap or skip rows
-- **Signed releases** — published from GitHub Actions with npm provenance
+**From version 1 nodes:** existing nodes keep working unchanged. Add a new node to get version 2 and re-enter the parameters. Check downstream nodes: version 2 Create/Update/Upsert output an item, SuiteQL rows lose `links`, and trigger items lose `_triggerMeta`.
 
-See [CHANGELOG.md](CHANGELOG.md) for full details.
+**From `n8n-nodes-netsuite-v2`:** install this package next to the old one, create a new credential with the same four values, replace each old node with a new one, activate, then uninstall the old package. A replaced trigger starts from activation and does not replay records.
 
-## Migrating from n8n-nodes-netsuite-v2
+---
 
-n8n identifies a node by its package name, so existing workflows keep pointing at the old package until you swap the nodes. It takes a few minutes per workflow:
+## Professional services
 
-1. Install `@invoqtech/n8n-nodes-netsuite` from **Settings > Community Nodes** (keep the old package installed for now).
-2. Create a new **NetSuite Client Credentials (Certificate) API** credential with the same four values: Account ID, Consumer Key, Certificate ID and private key.
-3. In each workflow, add the new NetSuite node next to the old one, copy its parameters, reconnect it, and delete the old node. Do the same for NetSuite Trigger nodes.
-4. Activate the workflow. A new trigger starts from the moment it is activated, so it will not replay old records.
-5. When no workflow uses the old nodes, uninstall `n8n-nodes-netsuite-v2`.
+InvoQ Technologies builds NetSuite integrations, SuiteScript and n8n automation, including what this connector does not do on its own:
+
+| Need | What we build |
+|---|---|
+| Real-time triggers | User Event scripts that call an n8n webhook |
+| Bulk create / update / delete | Restlets or Map/Reduce scripts for batch processing |
+| Role, subsidiary and permission design | Least-privilege integration roles |
+| Field mapping and data transformation | Integration architecture and consulting |
+
+[Contact InvoQ](https://invoqtech.com/?utm_source=github&utm_medium=readme)
 
 ---
 
 ## Contributing
 
 ```bash
-# Clone the repository
-git clone https://github.com/invoqtech/n8n-nodes-netsuite.git
-cd n8n-nodes-netsuite
-
-# Install dependencies
-npm install
-
-# Build
+npm ci --ignore-scripts
+npm run lint      # n8n-node lint, strict mode
 npm run build
-
-# Lint
-npm run lint
+npm test          # node:test against dist/
 ```
 
-Submit issues and pull requests via [GitHub](https://github.com/invoqtech/n8n-nodes-netsuite).
-
----
+Issues and pull requests: [github.com/invoqtech/n8n-nodes-netsuite](https://github.com/invoqtech/n8n-nodes-netsuite). Security reports: see [SECURITY.md](SECURITY.md).
 
 ## License
 

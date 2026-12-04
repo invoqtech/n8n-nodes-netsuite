@@ -1,0 +1,48 @@
+name: Bug report
+description: Something in the NetSuite node or trigger does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not paste private keys, consumer keys, tokens or account IDs. Redact them.
+  - type: input
+    id: package-version
+    attributes:
+      label: Package version
+      placeholder: 1.1.0
+    validations:
+      required: true
+  - type: input
+    id: n8n-version
+    attributes:
+      label: n8n version and hosting (Cloud, Docker, npm, queue mode?)
+    validations:
+      required: true
+  - type: dropdown
+    id: node-version
+    attributes:
+      label: Node type version
+      description: Shown in the node's settings. New nodes are version 2.
+      options: ['2', '1', 'Not sure']
+    validations:
+      required: true
+  - type: input
+    id: operation
+    attributes:
+      label: Node, resource and operation
+      placeholder: NetSuite > Record > Create, or NetSuite Trigger > Record Updated
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include the full error message from the node output (with secrets redacted).
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: A minimal workflow JSON helps most. Remove credentials before pasting.

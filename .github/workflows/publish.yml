@@ -51,6 +51,16 @@
 #
 # This will lint, build, prompt for a version bump, update the changelog,
 # commit, tag, and push — which triggers this workflow to publish to npm.
+#
+# ─── WHY 1.0.0 DID NOT PUBLISH FROM HERE ───────────────────────────────────────
+#
+# The run log is not in the repository, so the cause is not certain. The most
+# likely one: 1.0.0 was the first version of the renamed package
+# @invoqtech/n8n-nodes-netsuite. npm Trusted Publishing (Option A) can only be
+# configured on a package that already exists, and without an NPM_TOKEN secret
+# the first publish has no credentials. Now that the package exists, configure
+# the trusted publisher (or set NPM_TOKEN) before the next tag. Trusted
+# Publishing also needs npm >= 11.5.1, which the workflow now installs.
 
 name: Publish
 
@@ -78,22 +88,57 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 'lts/*'
+          node-version-file: '.nvmrc'
+          registry-url: 'https://registry.npmjs.org'
           cache: 'npm'
+
+      # Trusted Publishing (OIDC) needs npm 11.5.1 or later.
+      - name: Update npm
+        run: npm install -g npm@^11.5.1 && npm --version
 
       - name: Install dependencies
         run: 'npm ci --ignore-scripts'
 
-      - name: Release
-        # Publishes to npm with a provenance attestation (requires id-token: write above).
-        # Lint and build run automatically as part of the release process.
-        #
-        # Option A (OIDC): leave NPM_TOKEN unset — the token step is skipped and
-        #   npm uses the OIDC exchange instead.
-        # Option B (token): set NPM_TOKEN in repo secrets — it is written to
-        #   .npmrc here before publishing.
+      - name: Check tag matches package.json version
         run: |
-          [ -n "$NPM_TOKEN" ] && npm config set //registry.npmjs.org/:_authToken "$NPM_TOKEN"
+          version="$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF_NAME" != "$version" ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $version"
+            exit 1
+          fi
+
+      - name: Lint (strict)
+        run: 'npm run lint'
+
+      - name: Build
+        run: 'npm run build'
+
+      - name: Test
+        run: 'npm test'
+
+      - name: Skip if this version is already on npm
+        id: published
+        run: |
+          name="$(node -p "require('./package.json').name")"
+          version="$(node -p "require('./package.json').version")"
+          if npm view "$name@$version" version >/dev/null 2>&1; then
+            echo "::notice::$name@$version is already published; nothing to do."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Release
+        if: steps.published.outputs.exists != 'true'
+        # Publishes to npm with a provenance attestation (requires id-token: write above).
+        # `n8n-node release` lints and builds again, then runs npm publish.
+        #
+        # Option A (OIDC): leave NPM_TOKEN unset — npm uses the OIDC exchange.
+        # Option B (token): set NPM_TOKEN in repo secrets.
+        run: |
+          if [ -n "$NPM_TOKEN" ]; then
+            npm config set //registry.npmjs.org/:_authToken "$NPM_TOKEN"
+          fi
           npm run release
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}

@@ -1,10 +1,16 @@
 // Live smoke test against a NetSuite sandbox, without n8n.
 // Exercises the built credential (JWT PS256 token exchange), a Record GET,
-// and the polling trigger's baseline + watermark queries.
+// the polling trigger's queries (including the v2 transaction mapping and
+// deleted-record table), and with NS_SMOKE_WRITE=1 a write round trip.
 //
 //   npm run build
 //   NS_ACCOUNT_ID=1234567_SB1 NS_CONSUMER_KEY=... NS_CERT_ID=... \
 //   NS_PRIVATE_KEY_FILE=./private.pem node scripts/smoke-test.mjs [recordType]
+//
+// NS_PRIVATE_KEY (the PEM itself) can replace NS_PRIVATE_KEY_FILE.
+// NS_SMOKE_WRITE=1 creates, reads, updates and deletes one customer through
+// an external-ID upsert (sandbox only). NS_SMOKE_SUBSIDIARY sets its
+// subsidiary internal ID (required in OneWorld accounts).
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 
@@ -24,7 +30,7 @@ const credentials = {
 	accountId: env('NS_ACCOUNT_ID'),
 	consumerKey: env('NS_CONSUMER_KEY'),
 	certificateId: env('NS_CERT_ID'),
-	privateKey: readFileSync(env('NS_PRIVATE_KEY_FILE'), 'utf8'),
+	privateKey: process.env.NS_PRIVATE_KEY || readFileSync(env('NS_PRIVATE_KEY_FILE'), 'utf8'),
 };
 const recordType = process.argv[2] || 'customer';
 const base = u.buildSuiteTalkBaseUrl(credentials.accountId);
@@ -44,31 +50,39 @@ async function httpRequest(opts) {
 	} catch {}
 	if (!res.ok) {
 		const err = new Error(`HTTP ${res.status}`);
-		err.response = { status: res.status, data };
+		err.response = { status: res.status, data, headers: Object.fromEntries(res.headers) };
 		throw err;
+	}
+	if (opts.returnFullResponse) {
+		return { statusCode: res.status, headers: Object.fromEntries(res.headers), body: data };
 	}
 	return data;
 }
 
 const cred = new NetSuiteInvoqApi();
-const step = async (name, fn) => {
+// A failing step exits, except with { exit: false }: then it throws so a
+// cleanup step can still run.
+const step = async (name, fn, { exit = true } = {}) => {
 	process.stdout.write(`- ${name} ... `);
 	try {
 		const out = await fn();
-		console.log('OK', out ?? '');
+		console.log('OK', out === undefined ? '' : typeof out === 'string' ? out : JSON.stringify(out));
 		return out;
 	} catch (e) {
 		console.log('FAIL');
 		console.error('  ', e.response ? JSON.stringify(e.response.data).slice(0, 600) : e.message);
-		process.exit(1);
+		if (exit) process.exit(1);
+		throw e;
 	}
 };
 
-const { accessToken } = await step('1. Token exchange (certificate JWT)', async () => {
+let accessToken;
+await step('1. Token exchange (certificate JWT)', async () => {
 	const r = await cred.preAuthentication.call({ helpers: { httpRequest } }, credentials);
 	if (!r.accessToken) throw new Error('no accessToken returned');
-	return r;
-}).then((r) => r);
+	accessToken = r.accessToken; // never printed
+	return 'token received';
+});
 
 const authed = async (opts) => {
 	const signed = await cred.authenticate({ ...credentials, accessToken }, { ...opts, headers: { ...(opts.headers || {}) } });
@@ -126,4 +140,76 @@ await step('6. Trigger query (SELECT t.*, ORDER BY) over the last 24h', async ()
 	return `watermark from ${watermark}`;
 });
 
+await step('7. Transaction table: type codes used by the v2 trigger mapping', async () => {
+	const r = await suiteql(
+		'SELECT type, COUNT(*) AS n, MAX(createddate) AS c, MAX(lastmodifieddate) AS m FROM transaction GROUP BY type',
+		1000,
+	);
+	const present = new Set((r.items || []).map((i) => i.type));
+	const mapped = Object.entries(u.TRANSACTION_TYPE_CODES);
+	const missing = mapped.filter(([, code]) => !present.has(code)).map(([name, code]) => `${name}=${code}`);
+	return `${mapped.length - missing.length}/${mapped.length} mapped codes present` + (missing.length ? `; not in this account: ${missing.join(', ')}` : '');
+});
+
+await step('8. Deleted-record table and columns', async () => {
+	const r = await suiteql(u.buildDeletedBaselineQuery(recordType), 1);
+	const recent = await suiteql(`SELECT * FROM ${u.DELETED_RECORD_TABLE} ORDER BY ${u.DELETED_RECORD_COLUMNS.deletedDate} DESC`, 3);
+	const columns = Object.keys(recent.items?.[0] || {}).filter((k) => k !== 'links');
+	return `newest ${recordType} deletion ${r.items?.[0]?.[u.WM_COLUMN] || 'none'}; columns: ${columns.join(', ') || '(no rows)'}`;
+});
+
+if (process.env.NS_SMOKE_WRITE === '1') {
+	const externalId = `n8n-smoke-${Date.now()}`;
+	const recordBase = `${base}/record/v1/customer`;
+	const upsertUrl = `${base}/record/v1/${u.buildUpsertPath('customer', externalId, 2)}`;
+	const body = { companyName: `n8n smoke ${externalId}` };
+	if (process.env.NS_SMOKE_SUBSIDIARY) body.subsidiary = { id: process.env.NS_SMOKE_SUBSIDIARY };
+	const json = { 'Content-Type': 'application/json' };
+
+	const created = await step(`W1. Create customer by upsert to eid:${externalId} (204 + Location)`, async () => {
+		const res = await authed({ method: 'PUT', url: upsertUrl, body, headers: json, returnFullResponse: true });
+		const result = u.buildWriteResult(res);
+		if (!result.id) throw new Error(`no id in response: status ${res.statusCode}, headers ${JSON.stringify(res.headers)}`);
+		return result;
+	});
+	const id = String(created.id);
+	try {
+		await step(
+			`W2. Read customer ${id}`,
+			async () => {
+				const r = await authed({ method: 'GET', url: `${recordBase}/${u.encodeRecordRef(id)}` });
+				if (String(r.externalId) !== externalId) throw new Error(`externalId is ${r.externalId}`);
+				return `externalId ${r.externalId}`;
+			},
+			{ exit: false },
+		);
+		await step(`W3. Update customer ${id} (PATCH)`, async () => {
+			const res = await authed({
+				method: 'PATCH',
+				url: `${recordBase}/${u.encodeRecordRef(id)}`,
+				body: { comments: 'updated by n8n smoke test' },
+				headers: json,
+				returnFullResponse: true,
+			});
+			return u.buildWriteResult(res, id);
+		}, { exit: false });
+		await step('W4. Upsert the same external ID again updates the same record', async () => {
+			const res = await authed({ method: 'PUT', url: upsertUrl, body: { ...body, comments: 'upserted twice' }, headers: json, returnFullResponse: true });
+			const again = u.buildWriteResult(res);
+			if (again.id && String(again.id) !== id) throw new Error(`second upsert returned id ${again.id}, expected ${id}`);
+			return again;
+		}, { exit: false });
+	} catch {
+		process.exitCode = 1;
+	} finally {
+		await step(`W5. Delete customer ${id}`, async () => {
+			await authed({ method: 'DELETE', url: `${recordBase}/${u.encodeRecordRef(id)}` });
+		});
+	}
+}
+
+if (process.exitCode) {
+	console.log('\nSome write checks failed (the test customer was deleted).');
+	process.exit(1);
+}
 console.log('\nAll checks passed.');

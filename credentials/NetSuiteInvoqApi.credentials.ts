@@ -203,8 +203,8 @@ export class NetSuiteInvoqApi implements ICredentialType {
 	name = 'netSuiteInvoqApi';
 	displayName = 'NetSuite Client Credentials (Certificate) API';
 
-	icon: Icon = { light: 'file:../nodes/NetSuite/netsuite.svg', dark: 'file:../nodes/NetSuite/netsuite.dark.svg' };
-	documentationUrl = 'https://github.com/invoqtech/n8n-nodes-netsuite#netsuite-setup---prerequisites';
+	icon: Icon = { light: 'file:../nodes/NetSuite/netsuite.svg', dark: 'file:../nodes/NetSuite/netsuite.svg' };
+	documentationUrl = 'https://github.com/invoqtech/n8n-nodes-netsuite#netsuite-setup';
 
 	properties: INodeProperties[] = [
 		{

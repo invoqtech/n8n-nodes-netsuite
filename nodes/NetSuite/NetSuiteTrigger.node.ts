@@ -31,7 +31,7 @@ export class NetSuiteTrigger implements INodeType {
 	description: INodeTypeDescription = {
 		displayName: 'NetSuite Trigger',
 		name: 'netSuiteTrigger',
-		icon: { light: 'file:netsuite.svg', dark: 'file:netsuite.dark.svg' },
+		icon: { light: 'file:netsuite.svg', dark: 'file:netsuite.svg' },
 		group: ['trigger'],
 		version: [1, 2],
 		defaultVersion: 2,
@@ -60,17 +60,10 @@ export class NetSuiteTrigger implements INodeType {
 		hints: [
 			{
 				message:
-					'Polling triggers check for changes at intervals. For real-time, sub-second triggers, <a href="https://invoqtech.com/?utm_source=n8n&utm_medium=node-hint" target="_blank">InvoQ</a> can deploy custom SuiteScript webhooks in your NetSuite account.',
+					'Tip: The trigger polls at the interval set below, so changes arrive with up to one interval of delay. Each poll is one SuiteQL query and counts toward the account\'s concurrency limit.',
 				type: 'info' as const,
 				location: 'ndv' as const,
-				whenToDisplay: 'always' as const,
-			},
-			{
-				message:
-					'Processing large volumes of records? <a href="https://invoqtech.com/?utm_source=n8n&utm_medium=node-hint" target="_blank">InvoQ</a> can build custom Map/Reduce scripts for high-performance bulk NetSuite operations.',
-				type: 'info' as const,
-				location: 'ndv' as const,
-				whenToDisplay: 'afterExecution' as const,
+				whenToDisplay: 'beforeExecution' as const,
 			},
 		],
 		properties: [

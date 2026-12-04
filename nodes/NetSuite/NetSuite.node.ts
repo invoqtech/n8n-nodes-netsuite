@@ -34,7 +34,7 @@ export class NetSuite implements INodeType {
 	description: INodeTypeDescription = {
 		displayName: 'NetSuite',
 		name: 'netSuite',
-		icon: { light: 'file:netsuite.svg', dark: 'file:netsuite.dark.svg' },
+		icon: { light: 'file:netsuite.svg', dark: 'file:netsuite.svg' },
 		group: ['transform'],
 		version: [1, 2],
 		defaultVersion: 2,
@@ -61,32 +61,20 @@ export class NetSuite implements INodeType {
 		},
 		hints: [
 			{
-				message: 'Need help with complex NetSuite integrations? <a href="https://invoqtech.com/?utm_source=n8n&utm_medium=node-hint" target="_blank">InvoQ</a> offers custom SuiteScript development and integration consulting.',
+				message:
+					'Need a Restlet written or extended? <a href="https://invoqtech.com/?utm_source=n8n&utm_medium=node-hint" target="_blank">InvoQ</a> builds and maintains custom SuiteScript.',
 				type: 'info' as const,
 				location: 'ndv' as const,
-				whenToDisplay: 'always' as const,
+				whenToDisplay: 'beforeExecution' as const,
 				displayCondition: '={{ $parameter.resource === "restlet" }}',
 			},
 			{
-				message: 'Tip: Need to filter or select specific fields? Use the <b>SuiteQL</b> resource instead — it supports full SQL-like queries with WHERE clauses, JOINs, and field selection.',
+				message:
+					'Tip: Get Many returns record IDs only unless Fetch Full Records is on. For joins, computed columns or selected fields, the <b>SuiteQL</b> resource is usually faster.',
 				type: 'info' as const,
 				location: 'ndv' as const,
 				whenToDisplay: 'beforeExecution' as const,
 				displayCondition: '={{ $parameter.resource === "record" && $parameter.operation === "getAll" }}',
-			},
-			{
-				message: 'Need to create records with line items (invoices, sales orders)? These require nested JSON structures. <a href="https://invoqtech.com/?utm_source=n8n&utm_medium=node-hint" target="_blank">InvoQ</a> can help with complex transaction workflows.',
-				type: 'info' as const,
-				location: 'ndv' as const,
-				whenToDisplay: 'beforeExecution' as const,
-				displayCondition: '={{ $parameter.resource === "record" && $parameter.operation === "create" }}',
-			},
-			{
-				message: 'Need help with complex SuiteQL JOINs or custom record queries? <a href="https://invoqtech.com/?utm_source=n8n&utm_medium=node-hint" target="_blank">InvoQ</a> offers SuiteQL and integration consulting.',
-				type: 'info' as const,
-				location: 'ndv' as const,
-				whenToDisplay: 'beforeExecution' as const,
-				displayCondition: '={{ $parameter.resource === "suiteql" }}',
 			},
 		],
 		properties: [
