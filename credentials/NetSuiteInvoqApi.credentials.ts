@@ -28,6 +28,7 @@ function base64urlEncodeBuffer(buf: Buffer): string {
 }
 
 import { normalizeAccountId } from '../nodes/NetSuite/utils';
+import { preAuthenticateWithRotation } from '../nodes/NetSuite/certificates';
 
 
 /**
@@ -254,6 +255,68 @@ export class NetSuiteInvoqApi implements ICredentialType {
 			typeOptions: { expirable: true, password: true },
 			default: '',
 		},
+		{
+			displayName: 'Automatic Certificate Rotation (Experimental)',
+			name: 'rotationEnabled',
+			type: 'boolean',
+			default: false,
+			description:
+				'Whether n8n should replace the certificate before it expires: it generates a new key pair, uploads the certificate to NetSuite, switches to it once a token is issued with it, and revokes the old one on the next token refresh. Do not enable when this credential\'s values come from external secrets or the certificate is shared with another n8n instance. See the README.',
+		},
+		{
+			displayName: 'Rotate Before Expiry (Days)',
+			name: 'rotateBeforeDays',
+			type: 'number',
+			default: 30,
+			typeOptions: { minValue: 1, maxValue: 365 },
+			displayOptions: { show: { rotationEnabled: [true] } },
+		},
+		{
+			displayName: 'Role ID',
+			name: 'roleId',
+			type: 'string',
+			default: '',
+			placeholder: '1033',
+			description:
+				'Internal ID of the role in the current certificate mapping. The new certificate is uploaded with the same role and entity.',
+			displayOptions: { show: { rotationEnabled: [true] } },
+		},
+		{
+			displayName: 'Entity ID',
+			name: 'entityId',
+			type: 'string',
+			default: '',
+			placeholder: '-5',
+			description: 'Internal ID of the user (entity) in the current certificate mapping',
+			displayOptions: { show: { rotationEnabled: [true] } },
+		},
+		// Rotation state, written back by preAuthentication. Not shown in the UI.
+		{
+			displayName: 'Certificate Expires At',
+			name: 'certificateExpiresAt',
+			type: 'hidden',
+			// Not secret; the linter treats any "certificate" field as sensitive.
+			typeOptions: { password: true },
+			default: '',
+		},
+		{
+			displayName: 'Previous Certificate ID',
+			name: 'previousCertificateId',
+			type: 'hidden',
+			default: '',
+		},
+		{
+			displayName: 'Rotated Key Fingerprint',
+			name: 'rotatedKeyFingerprint',
+			type: 'hidden',
+			default: '',
+		},
+		{
+			displayName: 'Rotation Status',
+			name: 'rotationStatus',
+			type: 'hidden',
+			default: '',
+		},
 	];
 
 	// -----------------------------------------------------------------------
@@ -264,8 +327,36 @@ export class NetSuiteInvoqApi implements ICredentialType {
 		this: IHttpRequestHelper,
 		credentials: ICredentialDataDecryptedObject,
 	): Promise<IDataObject> {
-		const accessToken = await exchangeForAccessToken(this, credentials);
-		return { accessToken };
+		if (!credentials.rotationEnabled) {
+			const accessToken = await exchangeForAccessToken(this, credentials);
+			return { accessToken };
+		}
+		// Experimental certificate rotation: see nodes/NetSuite/certificates.ts.
+		// n8n persists every field returned here (except fields whose stored value
+		// is an expression), which is what lets the new key replace the old one.
+		return await preAuthenticateWithRotation(
+			{
+				accountId: credentials.accountId as string,
+				consumerKey: credentials.consumerKey as string,
+				certificateId: credentials.certificateId as string,
+				privateKey: normalizePem(String(credentials.privateKey ?? '')),
+				rotationEnabled: true,
+				rotateBeforeDays: credentials.rotateBeforeDays as number,
+				roleId: credentials.roleId as string,
+				entityId: credentials.entityId as string,
+				certificateExpiresAt: credentials.certificateExpiresAt as string,
+				previousCertificateId: credentials.previousCertificateId as string,
+				rotatedKeyFingerprint: credentials.rotatedKeyFingerprint as string,
+			},
+			{
+				mintToken: async (key) => await exchangeForAccessToken(this, { ...credentials, ...key }),
+				request: async (options, token) =>
+					await this.helpers.httpRequest({
+						...options,
+						headers: { ...(options.headers ?? {}), Authorization: `Bearer ${token}` },
+					}),
+			},
+		);
 	}
 
 	// -----------------------------------------------------------------------

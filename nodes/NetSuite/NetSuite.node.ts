@@ -8,6 +8,7 @@ import type {
 } from 'n8n-workflow';
 import { NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
 
+import { listCertificates, revokeCertificate } from './certificates';
 import {
 	buildRestletBaseUrl,
 	buildSuiteTalkBaseUrl,
@@ -97,6 +98,7 @@ export class NetSuite implements INodeType {
 				name: 'resource',
 				type: 'options',
 				noDataExpression: true,
+				displayOptions: { show: { '@version': [1] } },
 				options: [
 					{
 						name: 'Record',
@@ -112,6 +114,82 @@ export class NetSuite implements INodeType {
 					},
 				],
 				default: 'record',
+			},
+
+			{
+				displayName: 'Resource',
+				name: 'resource',
+				type: 'options',
+				noDataExpression: true,
+				displayOptions: { show: { '@version': [{ _cnd: { gte: 2 } }] } },
+				options: [
+					{
+						name: 'Certificate',
+						value: 'certificate',
+						description: 'OAuth 2.0 client credentials certificates of this integration (experimental)',
+					},
+					{
+						name: 'Record',
+						value: 'record',
+					},
+					{
+						name: 'Restlet',
+						value: 'restlet',
+					},
+					{
+						name: 'SuiteQL',
+						value: 'suiteql',
+					},
+				],
+				default: 'record',
+			},
+
+			// ----------------------------------
+			//         Certificate Operations
+			// ----------------------------------
+			{
+				displayName: 'Operation',
+				name: 'operation',
+				type: 'options',
+				noDataExpression: true,
+				displayOptions: {
+					show: {
+						'@version': [{ _cnd: { gte: 2 } }],
+						resource: ['certificate'],
+					},
+				},
+				options: [
+					{
+						name: 'Get Many',
+						value: 'getAll',
+						description:
+							'List the certificates uploaded for this integration, e.g. to alert before one expires',
+						action: 'Get many certificates',
+					},
+					{
+						name: 'Revoke',
+						value: 'revoke',
+						description: 'Revoke a certificate so it can no longer be used to obtain tokens',
+						action: 'Revoke a certificate',
+					},
+				],
+				default: 'getAll',
+			},
+			{
+				displayName: 'Certificate ID',
+				name: 'certificateId',
+				type: 'string',
+				default: '',
+				required: true,
+				description:
+					'ID of the certificate to revoke. The certificate this credential currently signs with cannot be revoked here.',
+				displayOptions: {
+					show: {
+						'@version': [{ _cnd: { gte: 2 } }],
+						resource: ['certificate'],
+						operation: ['revoke'],
+					},
+				},
 			},
 
 			// ----------------------------------
@@ -867,6 +945,8 @@ export class NetSuite implements INodeType {
 					results = await executeSuiteQL(ctx, i);
 				} else if (resource === 'restlet') {
 					results = await executeRestlet(ctx, operation, i);
+				} else if (resource === 'certificate' && typeVersion >= 2) {
+					results = await executeCertificate(ctx, operation, i, credentials);
 				}
 
 				const executionData = this.helpers.constructExecutionMetaData(
@@ -1167,6 +1247,45 @@ async function executeSuiteQL(ctx: OperationContext, i: number): Promise<IDataOb
 	if (ctx.typeVersion < 2) return items;
 	const shape = { stripLinks: true, convertTypes: Boolean(options.convertTypes) };
 	return items.map((row) => shapeSuiteQlRow(row, shape));
+}
+
+async function executeCertificate(
+	ctx: OperationContext,
+	operation: string,
+	i: number,
+	credentials: IDataObject,
+): Promise<IDataObject[]> {
+	const { fn } = ctx;
+	const accountId = String(credentials.accountId ?? '');
+	const clientId = String(credentials.consumerKey ?? '');
+	const request = async (options: IHttpRequestOptions) =>
+		await ctx.request(options, String(options.method ?? 'GET').toUpperCase() === 'GET');
+
+	if (operation === 'getAll') {
+		const certificates = await listCertificates(request, accountId, clientId);
+		if (i === 0 && credentials.rotationEnabled && credentials.rotationStatus) {
+			const message = `Certificate rotation: ${String(credentials.rotationStatus)}`;
+			if (typeof fn.addExecutionHints === 'function') {
+				fn.addExecutionHints({ message, type: 'info', location: 'outputPane' });
+			}
+		}
+		return certificates;
+	}
+
+	if (operation === 'revoke') {
+		const certificateId = requireParameter(ctx, 'certificateId', 'Certificate ID', i);
+		if (certificateId === String(credentials.certificateId ?? '').trim()) {
+			throw new NodeOperationError(
+				fn.getNode(),
+				'This is the certificate the credential signs with; revoking it would lock this credential out',
+				{ itemIndex: i },
+			);
+		}
+		await revokeCertificate(request, accountId, clientId, certificateId);
+		return [{ success: true, certificateId }];
+	}
+
+	throw new NodeOperationError(fn.getNode(), `Unsupported certificate operation: ${operation}`, { itemIndex: i });
 }
 
 async function executeRestlet(ctx: OperationContext, operation: string, i: number): Promise<IDataObject[]> {
