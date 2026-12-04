@@ -19,7 +19,10 @@ export const MAX_PAGES = 500;
 // ---------------------------------------------------------------------------
 
 export function normalizeAccountId(accountId: string): string {
-	return accountId.toLowerCase().replace(/_/g, '-');
+	return String(accountId ?? '')
+		.trim()
+		.toLowerCase()
+		.replace(/_/g, '-');
 }
 
 export function buildSuiteTalkBaseUrl(accountId: string): string {
@@ -61,8 +64,93 @@ export function shiftTimestamp(ts: string, hours: number): string {
 	return new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
 }
 
-export function buildBaselineQuery(recordType: string, watermarkField: string): string {
-	return `SELECT TO_CHAR(MAX(${watermarkField}), '${NS_TS_FORMAT}') AS ${WM_COLUMN} FROM ${recordType}`;
+/**
+ * Common REST transaction record names mapped to the SuiteQL `transaction`
+ * table. SuiteQL has no per-type transaction tables: every transaction lives in
+ * `transaction` with a `type` code, and its creation column is `createddate`.
+ * The type codes are UNVERIFIED against a live account; see VERIFY_IN_SANDBOX.md.
+ */
+export const TRANSACTION_TYPE_CODES: Record<string, string> = {
+	cashSale: 'CashSale',
+	creditMemo: 'CustCred',
+	customerPayment: 'CustPymt',
+	deposit: 'Deposit',
+	estimate: 'Estimate',
+	expenseReport: 'ExpRept',
+	invoice: 'CustInvc',
+	itemFulfillment: 'ItemShip',
+	itemReceipt: 'ItemRcpt',
+	journalEntry: 'Journal',
+	purchaseOrder: 'PurchOrd',
+	returnAuthorization: 'RtnAuth',
+	salesOrder: 'SalesOrd',
+	transferOrder: 'TrnfrOrd',
+	vendorBill: 'VendBill',
+	vendorPayment: 'VendPymt',
+};
+
+export const TRANSACTION_TABLE = 'transaction';
+export const TRANSACTION_CREATED_FIELD = 'createddate';
+export const DEFAULT_CREATED_FIELD = 'datecreated';
+export const DEFAULT_MODIFIED_FIELD = 'lastmodifieddate';
+
+export interface TriggerSource {
+	table: string;
+	typeCode?: string;
+	createdField: string;
+	modifiedField: string;
+}
+
+/**
+ * Work out which SuiteQL table and columns to poll for a record type.
+ * Version 1 always polls a table named after the record type. Version 2 maps
+ * common transaction record names to the `transaction` table. Date fields the
+ * user sets explicitly always win.
+ */
+export function resolveTriggerSource(
+	recordType: string,
+	overrides: { createdField?: string; modifiedField?: string },
+	typeVersion: number,
+): TriggerSource {
+	const created = (overrides.createdField || '').trim();
+	const modified = (overrides.modifiedField || '').trim();
+	const typeCode = typeVersion >= 2 ? lookupTransactionTypeCode(recordType) : undefined;
+	if (typeCode) {
+		return {
+			table: TRANSACTION_TABLE,
+			typeCode,
+			createdField: created || TRANSACTION_CREATED_FIELD,
+			modifiedField: modified || DEFAULT_MODIFIED_FIELD,
+		};
+	}
+	return {
+		table: recordType,
+		createdField: created || DEFAULT_CREATED_FIELD,
+		modifiedField: modified || DEFAULT_MODIFIED_FIELD,
+	};
+}
+
+export function lookupTransactionTypeCode(recordType: string): string | undefined {
+	if (Object.prototype.hasOwnProperty.call(TRANSACTION_TYPE_CODES, recordType)) {
+		return TRANSACTION_TYPE_CODES[recordType];
+	}
+	const lower = recordType.toLowerCase();
+	const key = Object.keys(TRANSACTION_TYPE_CODES).find((k) => k.toLowerCase() === lower);
+	return key ? TRANSACTION_TYPE_CODES[key] : undefined;
+}
+
+function typeCodeFilter(typeCode: string | undefined, alias: string): string {
+	return typeCode ? `${alias}type = '${typeCode.replace(/'/g, "''")}'` : '';
+}
+
+export function buildBaselineQuery(recordType: string, watermarkField: string, typeCode?: string): string {
+	if (!typeCode) {
+		return `SELECT TO_CHAR(MAX(${watermarkField}), '${NS_TS_FORMAT}') AS ${WM_COLUMN} FROM ${recordType}`;
+	}
+	return (
+		`SELECT TO_CHAR(MAX(t.${watermarkField}), '${NS_TS_FORMAT}') AS ${WM_COLUMN} ` +
+		`FROM ${recordType} t WHERE ${typeCodeFilter(typeCode, 't.')}`
+	);
 }
 
 export function buildTriggerQuery(opts: {
@@ -73,13 +161,27 @@ export function buildTriggerQuery(opts: {
 	dateModifiedField: string;
 	additionalFilters: string;
 	watermark: string;
+	/** SuiteQL transaction type code, when polling the transaction table */
+	typeCode?: string;
+	/** Node version; 2+ uses the corrected "updated" definition */
+	typeVersion?: number;
 }): string {
 	const wmField = opts.event === 'created' ? opts.dateCreatedField : opts.dateModifiedField;
 	const since = `TO_DATE('${opts.watermark}', '${NS_TS_FORMAT}')`;
 	const selected = opts.fields.trim() === '*' || !opts.fields.trim() ? 't.*' : opts.fields;
 	let where = `t.${wmField} >= ${since}`;
+	if (opts.typeCode) {
+		where += ` AND ${typeCodeFilter(opts.typeCode, 't.')}`;
+	}
 	if (opts.event === 'updated') {
-		where += ` AND t.${opts.dateCreatedField} < ${since}`;
+		if ((opts.typeVersion ?? 1) >= 2) {
+			// Modified after it was created, however old the creation is. The v1
+			// form (created before the watermark) dropped records created after
+			// the watermark and edited before the next poll.
+			where += ` AND t.${opts.dateModifiedField} > t.${opts.dateCreatedField}`;
+		} else {
+			where += ` AND t.${opts.dateCreatedField} < ${since}`;
+		}
 	}
 	if (opts.additionalFilters.trim()) {
 		where += ` ${opts.additionalFilters.trim()}`;
@@ -327,3 +429,159 @@ export const SUITEQL_TEMPLATES: Record<string, string> = {
 	recentVendorBills:
 		"SELECT id, tranid, entity, trandate, foreigntotal FROM transaction WHERE type = 'VendBill' AND trandate >= SYSDATE - 30 ORDER BY trandate DESC",
 };
+
+// ---------------------------------------------------------------------------
+// JSON parameters
+// ---------------------------------------------------------------------------
+
+/**
+ * Read a JSON parameter that may arrive as a string (typed by the user) or as
+ * an already-parsed value (an expression such as `={{ $json }}`). Throws a
+ * plain Error with a readable message; callers wrap it with the item index.
+ */
+export function parseJsonInput(
+	value: unknown,
+	label: string,
+	options: { allowArray?: boolean } = {},
+): IDataObject | IDataObject[] {
+	let parsed: unknown = value;
+	if (value === undefined || value === null) return {};
+	if (typeof value === 'string') {
+		const text = value.trim();
+		if (!text) return {};
+		let parseError: string | undefined;
+		try {
+			parsed = JSON.parse(text);
+		} catch (error) {
+			parseError = (error as Error).message;
+		}
+		if (parseError !== undefined) {
+			const preview = text.length > 100 ? `${text.slice(0, 100)}...` : text;
+			throw new Error(`Invalid JSON in ${label}: ${parseError}. Value: ${preview}`);
+		}
+	}
+	if (Array.isArray(parsed)) {
+		if (options.allowArray) return parsed as IDataObject[];
+		throw new Error(`${label} must be a JSON object, not an array`);
+	}
+	if (parsed === null || typeof parsed !== 'object') {
+		throw new Error(`${label} must be a JSON object, got ${parsed === null ? 'null' : typeof parsed}`);
+	}
+	return parsed as IDataObject;
+}
+
+// ---------------------------------------------------------------------------
+// Record URL helpers
+// ---------------------------------------------------------------------------
+
+/** Path segment for a record reference: an internal ID, or `eid:<external id>` */
+export function encodeRecordRef(id: string): string {
+	const value = String(id);
+	if (value.startsWith('eid:')) return `eid:${encodeURIComponent(value.slice(4))}`;
+	return encodeURIComponent(value);
+}
+
+/** Upsert path. v1 kept its historical `{field}={value}` form; v2 uses `eid:{value}` */
+export function buildUpsertPath(
+	recordType: string,
+	externalIdValue: string,
+	typeVersion: number,
+	externalIdField = 'externalid',
+): string {
+	if (typeVersion >= 2) return `${recordType}/eid:${encodeURIComponent(externalIdValue)}`;
+	return `${recordType}/${externalIdField}=${externalIdValue}`;
+}
+
+// ---------------------------------------------------------------------------
+// Write responses (POST / PATCH / PUT return 204 + Location, no body)
+// ---------------------------------------------------------------------------
+
+export interface FullResponse {
+	body?: unknown;
+	headers?: Record<string, unknown>;
+	statusCode?: number;
+}
+
+export function getHeader(headers: Record<string, unknown> | undefined, name: string): string | undefined {
+	if (!headers) return undefined;
+	const wanted = name.toLowerCase();
+	for (const [key, value] of Object.entries(headers)) {
+		if (key.toLowerCase() === wanted) {
+			if (Array.isArray(value)) return value.length ? String(value[0]) : undefined;
+			return value === undefined || value === null ? undefined : String(value);
+		}
+	}
+	return undefined;
+}
+
+/** Last path segment of a Location header, decoded, without query string */
+export function extractIdFromLocation(location: string | undefined): string | undefined {
+	if (!location) return undefined;
+	const path = location.split(/[?#]/)[0].replace(/\/+$/, '');
+	const segment = path.slice(path.lastIndexOf('/') + 1);
+	if (!segment) return undefined;
+	try {
+		return decodeURIComponent(segment);
+	} catch {
+		return segment;
+	}
+}
+
+export function buildWriteResult(response: unknown, fallbackId?: string): IDataObject {
+	const res = (response ?? {}) as FullResponse;
+	const location = getHeader(res.headers, 'location');
+	const id = extractIdFromLocation(location) ?? fallbackId ?? null;
+	return { success: true, id, location: location ?? null };
+}
+
+// ---------------------------------------------------------------------------
+// Pagination
+// ---------------------------------------------------------------------------
+
+/** NetSuite's maximum page size for SuiteQL and record collections */
+export const NETSUITE_MAX_PAGE_SIZE = 1000;
+
+/**
+ * Page size for a request. One size is used for every page of a run, so each
+ * offset is a multiple of the page size; the last page is trimmed instead.
+ */
+export function pageSizeFor(returnAll: boolean, limit: number): number {
+	if (returnAll) return NETSUITE_MAX_PAGE_SIZE;
+	const n = Math.floor(Number(limit));
+	if (!Number.isFinite(n) || n < 1) return 1;
+	return Math.min(NETSUITE_MAX_PAGE_SIZE, n);
+}
+
+export interface Page {
+	items: IDataObject[];
+	hasMore: boolean;
+}
+
+/**
+ * Fetch pages until `limit` rows are collected (or all rows with returnAll),
+ * the API reports no more data, or `maxPages` is reached. `truncated` is true
+ * only when the page cap stopped the loop while more data existed.
+ */
+export async function collectPages(
+	fetchPage: (limit: number, offset: number) => Promise<Page>,
+	opts: { returnAll: boolean; limit: number; maxPages?: number },
+): Promise<{ items: IDataObject[]; truncated: boolean; pages: number }> {
+	const pageSize = pageSizeFor(opts.returnAll, opts.limit);
+	const target = opts.returnAll ? Infinity : Math.max(1, Math.floor(Number(opts.limit)) || 1);
+	const maxPages = opts.maxPages ?? MAX_PAGES;
+	const items: IDataObject[] = [];
+	let offset = 0;
+	let pages = 0;
+	for (;;) {
+		if (pages >= maxPages) return { items, truncated: true, pages };
+		pages++;
+		const page = await fetchPage(pageSize, offset);
+		items.push(...page.items);
+		if (items.length >= target) {
+			items.length = target;
+			return { items, truncated: false, pages };
+		}
+		if (!page.hasMore || page.items.length === 0) return { items, truncated: false, pages };
+		offset += page.items.length;
+	}
+}

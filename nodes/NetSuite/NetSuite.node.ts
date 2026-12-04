@@ -9,13 +9,19 @@ import type {
 import { NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
 
 import {
-	buildSuiteTalkBaseUrl,
 	buildRestletBaseUrl,
+	buildSuiteTalkBaseUrl,
+	buildUpsertPath,
+	buildWriteResult,
+	collectPages,
+	encodeRecordRef,
+	MAX_PAGES,
+	NETSUITE_MAX_PAGE_SIZE,
+	parseJsonInput,
+	parseNetSuiteError,
 	recordTypeProperty,
 	searchRecordTypes,
-	parseNetSuiteError,
 	SUITEQL_TEMPLATES,
-	MAX_PAGES,
 } from './utils';
 
 export class NetSuite implements INodeType {
@@ -24,7 +30,8 @@ export class NetSuite implements INodeType {
 		name: 'netSuite',
 		icon: { light: 'file:netsuite.svg', dark: 'file:netsuite.dark.svg' },
 		group: ['transform'],
-		version: 1,
+		version: [1, 2],
+		defaultVersion: 2,
 		subtitle: '={{$parameter["operation"] + ": " + $parameter["resource"]}}',
 		description: 'Interact with NetSuite via REST API, SuiteQL, and Restlets using OAuth 2.0 Client Credentials',
 		defaults: {
@@ -249,6 +256,7 @@ export class NetSuite implements INodeType {
 				description: 'The field name used to match records for upsert (e.g., "externalid" or a custom field)',
 				displayOptions: {
 					show: {
+						'@version': [1],
 						resource: ['record'],
 						operation: ['upsert'],
 					},
@@ -259,7 +267,8 @@ export class NetSuite implements INodeType {
 				name: 'externalIdValue',
 				type: 'string',
 				default: '',
-				description: 'The value of the external ID field to match for upsert',
+				description:
+					'The external ID of the record. Version 2 sends it as eid:{value}, so an existing record with this external ID is updated and otherwise a new one is created.',
 				displayOptions: {
 					show: {
 						resource: ['record'],
@@ -291,7 +300,31 @@ export class NetSuite implements INodeType {
 				],
 			},
 
-		{
+			{
+				displayName: 'Write Options',
+				name: 'writeOptions',
+				type: 'collection',
+				placeholder: 'Add Option',
+				default: {},
+				displayOptions: {
+					show: {
+						'@version': [{ _cnd: { gte: 2 } }],
+						resource: ['record'],
+						operation: ['create', 'update', 'upsert'],
+					},
+				},
+				options: [
+					{
+						displayName: 'Return Full Record',
+						name: 'returnFullRecord',
+						type: 'boolean',
+						default: false,
+						description:
+							'Whether to read the record back after writing it and return all of its fields. NetSuite itself only returns the new record\'s ID.',
+					},
+				],
+			},
+			{
 				displayName: 'Return All',
 				name: 'recordReturnAll',
 				type: 'boolean',
@@ -320,6 +353,29 @@ export class NetSuite implements INodeType {
 						recordReturnAll: [false],
 					},
 				},
+			},
+			{
+				displayName: 'Options',
+				name: 'listOptions',
+				type: 'collection',
+				placeholder: 'Add Option',
+				default: {},
+				displayOptions: {
+					show: {
+						'@version': [{ _cnd: { gte: 2 } }],
+						resource: ['record'],
+						operation: ['getAll'],
+					},
+				},
+				options: [
+					{
+						displayName: 'Allow Truncated Results',
+						name: 'allowTruncated',
+						type: 'boolean',
+						default: false,
+						description: `Whether to return the rows read so far instead of failing when the ${MAX_PAGES}-page safety limit is reached`,
+					},
+				],
 			},
 			{
 				displayName: 'Additional Options',
@@ -453,6 +509,30 @@ export class NetSuite implements INodeType {
 				},
 			},
 
+			{
+				displayName: 'Options',
+				name: 'suiteqlOptions',
+				type: 'collection',
+				placeholder: 'Add Option',
+				default: {},
+				displayOptions: {
+					show: {
+						'@version': [{ _cnd: { gte: 2 } }],
+						resource: ['suiteql'],
+						operation: ['execute'],
+					},
+				},
+				options: [
+					{
+						displayName: 'Allow Truncated Results',
+						name: 'allowTruncated',
+						type: 'boolean',
+						default: false,
+						description: `Whether to return the rows read so far instead of failing when the ${MAX_PAGES}-page safety limit is reached`,
+					},
+				],
+			},
+
 			// ----------------------------------
 			//         Restlet Fields
 			// ----------------------------------
@@ -540,268 +620,40 @@ export class NetSuite implements INodeType {
 
 	async execute(this: IExecuteFunctions): Promise<INodeExecutionData[][]> {
 		const items = this.getInputData();
-		const returnData: IDataObject[] = [];
+		const returnData: INodeExecutionData[] = [];
 		const resource = this.getNodeParameter('resource', 0) as string;
 		const operation = this.getNodeParameter('operation', 0) as string;
 		const credentials = await this.getCredentials('netSuiteInvoqApi');
-		const suiteTalkBase = buildSuiteTalkBaseUrl(credentials.accountId as string);
-		const restletBase = buildRestletBaseUrl(credentials.accountId as string);
+		const ctx: OperationContext = {
+			fn: this,
+			typeVersion: this.getNode().typeVersion,
+			suiteTalkBase: buildSuiteTalkBaseUrl(credentials.accountId as string),
+			restletBase: buildRestletBaseUrl(credentials.accountId as string),
+			request: async (options: IHttpRequestOptions) =>
+				await this.helpers.httpRequestWithAuthentication.call(this, 'netSuiteInvoqApi', options),
+		};
 
 		for (let i = 0; i < items.length; i++) {
 			try {
-				let responseData: IDataObject | IDataObject[] | undefined;
-
+				let results: IDataObject[] = [];
 				if (resource === 'record') {
-					const recordType = this.getNodeParameter('recordType', i, '', { extractValue: true }) as string;
-
-					if (operation === 'get') {
-						const recordId = this.getNodeParameter('recordId', i) as string;
-						if (!recordId) {
-							throw new NodeOperationError(this.getNode(), 'Record ID is required', { itemIndex: i });
-						}
-						const additionalOptions = this.getNodeParameter('additionalOptions', i, {}) as IDataObject;
-						const qs: IDataObject = {};
-						if (additionalOptions.fields) qs.fields = additionalOptions.fields;
-						if (additionalOptions.expandSubResources) qs.expandSubResources = 'true';
-
-						responseData = (await this.helpers.httpRequestWithAuthentication.call(
-							this,
-							'netSuiteInvoqApi',
-							{
-								method: 'GET',
-								url: `${suiteTalkBase}/record/v1/${recordType}/${recordId}`,
-								qs,
-							} as IHttpRequestOptions,
-						)) as IDataObject;
-					} else if (operation === 'getAll') {
-						const recordReturnAll = this.getNodeParameter('recordReturnAll', i, false) as boolean;
-						const recordLimit = recordReturnAll ? 1000 : (this.getNodeParameter('recordLimit', i, 1000) as number);
-						const qs: IDataObject = { limit: recordLimit };
-
-						const allRecords: IDataObject[] = [];
-						let nextUrl: string | undefined = `${suiteTalkBase}/record/v1/${recordType}`;
-						let pageCount = 0;
-
-						while (nextUrl && pageCount < MAX_PAGES) {
-							pageCount++;
-							const response = (await this.helpers.httpRequestWithAuthentication.call(
-								this,
-								'netSuiteInvoqApi',
-								{
-									method: 'GET',
-									url: nextUrl,
-									qs,
-								} as IHttpRequestOptions,
-							)) as IDataObject;
-
-							const pageItems = (response.items as IDataObject[]) || [];
-							allRecords.push(...pageItems);
-
-							if (!recordReturnAll) {
-								nextUrl = undefined;
-							} else {
-								const links = (response.links as Array<{ rel: string; href: string }>) || [];
-								const nextLink = links.find((l) => l.rel === 'next');
-								nextUrl = nextLink ? nextLink.href : undefined;
-								// Clear qs for subsequent pages since nextUrl contains all params
-								if (nextUrl) {
-									Object.keys(qs).forEach((key) => delete qs[key]);
-								}
-							}
-						}
-
-						responseData = allRecords;
-					} else if (operation === 'create') {
-						const jsonFields = this.getNodeParameter('fields.jsonFields', i, '{}') as string;
-						let body: IDataObject;
-						try {
-							body = JSON.parse(jsonFields) as IDataObject;
-						} catch (e) {
-							throw new NodeOperationError(
-								this.getNode(),
-								`Invalid JSON in Fields: ${(e as Error).message}. Value: ${jsonFields.substring(0, 100)}`,
-								{ itemIndex: i },
-							);
-						}
-						responseData = (await this.helpers.httpRequestWithAuthentication.call(
-							this,
-							'netSuiteInvoqApi',
-							{
-								method: 'POST',
-								url: `${suiteTalkBase}/record/v1/${recordType}`,
-								body,
-								headers: { 'Content-Type': 'application/json' },
-							} as IHttpRequestOptions,
-						)) as IDataObject;
-					} else if (operation === 'update') {
-						const recordId = this.getNodeParameter('recordId', i) as string;
-						if (!recordId) {
-							throw new NodeOperationError(this.getNode(), 'Record ID is required', { itemIndex: i });
-						}
-						const jsonFields = this.getNodeParameter('fields.jsonFields', i, '{}') as string;
-						let body: IDataObject;
-						try {
-							body = JSON.parse(jsonFields) as IDataObject;
-						} catch (e) {
-							throw new NodeOperationError(
-								this.getNode(),
-								`Invalid JSON in Fields: ${(e as Error).message}. Value: ${jsonFields.substring(0, 100)}`,
-								{ itemIndex: i },
-							);
-						}
-						responseData = (await this.helpers.httpRequestWithAuthentication.call(
-							this,
-							'netSuiteInvoqApi',
-							{
-								method: 'PATCH',
-								url: `${suiteTalkBase}/record/v1/${recordType}/${recordId}`,
-								body,
-								headers: { 'Content-Type': 'application/json' },
-							} as IHttpRequestOptions,
-						)) as IDataObject;
-					} else if (operation === 'upsert') {
-						const externalIdField = this.getNodeParameter('externalIdField', i) as string;
-						const externalIdValue = this.getNodeParameter('externalIdValue', i) as string;
-						if (!externalIdValue) {
-							throw new NodeOperationError(this.getNode(), 'External ID Value is required for upsert', { itemIndex: i });
-						}
-						const jsonFields = this.getNodeParameter('fields.jsonFields', i, '{}') as string;
-						let body: IDataObject;
-						try {
-							body = JSON.parse(jsonFields) as IDataObject;
-						} catch (e) {
-							throw new NodeOperationError(
-								this.getNode(),
-								`Invalid JSON in Fields: ${(e as Error).message}. Value: ${jsonFields.substring(0, 100)}`,
-								{ itemIndex: i },
-							);
-						}
-						responseData = (await this.helpers.httpRequestWithAuthentication.call(
-							this,
-							'netSuiteInvoqApi',
-							{
-								method: 'PUT',
-								url: `${suiteTalkBase}/record/v1/${recordType}/${externalIdField}=${externalIdValue}`,
-								body,
-								headers: { 'Content-Type': 'application/json' },
-							} as IHttpRequestOptions,
-						)) as IDataObject;
-					} else if (operation === 'delete') {
-						const recordId = this.getNodeParameter('recordId', i) as string;
-						if (!recordId) {
-							throw new NodeOperationError(this.getNode(), 'Record ID is required', { itemIndex: i });
-						}
-						await this.helpers.httpRequestWithAuthentication.call(
-							this,
-							'netSuiteInvoqApi',
-							{
-								method: 'DELETE',
-								url: `${suiteTalkBase}/record/v1/${recordType}/${recordId}`,
-							} as IHttpRequestOptions,
-						);
-						responseData = { success: true, id: recordId };
-					}
+					results = await executeRecord(ctx, operation, i);
 				} else if (resource === 'suiteql') {
-					const queryTemplate = this.getNodeParameter('queryTemplate', i, 'custom') as string;
-					const query = queryTemplate === 'custom'
-						? (this.getNodeParameter('query', i) as string)
-						: SUITEQL_TEMPLATES[queryTemplate];
-					const returnAll = this.getNodeParameter('returnAll', i, false) as boolean;
-					const limit = returnAll ? 1000 : (this.getNodeParameter('limit', i, 1000) as number);
-
-					const allItems: IDataObject[] = [];
-					let offset = 0;
-					let hasMore = true;
-					let pageCount = 0;
-
-					while (hasMore && pageCount < MAX_PAGES) {
-						pageCount++;
-						const response = (await this.helpers.httpRequestWithAuthentication.call(
-							this,
-							'netSuiteInvoqApi',
-							{
-								method: 'POST',
-								url: `${suiteTalkBase}/query/v1/suiteql`,
-								qs: { limit, offset },
-								body: { q: query },
-								headers: {
-									'Content-Type': 'application/json',
-									Prefer: 'transient',
-								},
-							} as IHttpRequestOptions,
-						)) as IDataObject;
-
-						const pageItems = (response.items as IDataObject[]) || [];
-						allItems.push(...pageItems);
-
-						if (!returnAll || !response.hasMore) {
-							hasMore = false;
-						} else {
-							offset += pageItems.length;
-						}
-					}
-
-					responseData = allItems;
+					results = await executeSuiteQL(ctx, i);
 				} else if (resource === 'restlet') {
-					const scriptId = this.getNodeParameter('scriptId', i) as number;
-					const deployId = this.getNodeParameter('deployId', i, 1) as number;
-					const method = operation.toUpperCase() as 'GET' | 'POST' | 'PUT' | 'DELETE';
-
-					const qs: IDataObject = {
-						script: scriptId,
-						deploy: deployId,
-					};
-
-					// Add additional query parameters
-					const additionalParams = this.getNodeParameter(
-						'restletParams.parameter',
-						i,
-						[],
-					) as Array<{ name: string; value: string }>;
-					for (const param of additionalParams) {
-						if (param.name) {
-							qs[param.name] = param.value;
-						}
-					}
-
-					const requestOptions: IHttpRequestOptions = {
-						method,
-						url: restletBase,
-						qs,
-						headers: { 'Content-Type': 'application/json' },
-					};
-
-					if (method === 'POST' || method === 'PUT') {
-						const bodyJson = this.getNodeParameter('restletBody', i, '{}') as string;
-						try {
-							requestOptions.body = JSON.parse(bodyJson) as IDataObject;
-						} catch (e) {
-							throw new NodeOperationError(
-								this.getNode(),
-								`Invalid JSON in Restlet Body: ${(e as Error).message}. Value: ${bodyJson.substring(0, 100)}`,
-								{ itemIndex: i },
-							);
-						}
-					}
-
-					responseData = (await this.helpers.httpRequestWithAuthentication.call(
-						this,
-						'netSuiteInvoqApi',
-						requestOptions,
-					)) as IDataObject;
+					results = await executeRestlet(ctx, operation, i);
 				}
 
-				if (Array.isArray(responseData)) {
-					for (const item of responseData) {
-						returnData.push(item);
-					}
-				} else if (responseData) {
-					returnData.push(responseData);
-				}
+				const executionData = this.helpers.constructExecutionMetaData(
+					this.helpers.returnJsonArray(results),
+					{ itemData: { item: i } },
+				);
+				// Not push(...spread): a large result set would overflow the call stack.
+				for (const entry of executionData) returnData.push(entry);
 			} catch (error) {
 				if (error instanceof NodeOperationError) {
 					if (this.continueOnFail()) {
-						returnData.push({ error: error.message });
+						returnData.push({ json: { error: error.message }, pairedItem: { item: i } });
 						continue;
 					}
 					throw new NodeOperationError(this.getNode(), error, { itemIndex: i });
@@ -811,13 +663,239 @@ export class NetSuite implements INodeType {
 				this.logger.error(`NetSuite error: ${errorMessage}`, { error });
 
 				if (this.continueOnFail()) {
-					returnData.push({ error: errorMessage });
+					returnData.push({ json: { error: errorMessage }, pairedItem: { item: i } });
 					continue;
 				}
 				throw new NodeOperationError(this.getNode(), errorMessage, { itemIndex: i });
 			}
 		}
 
-		return [this.helpers.returnJsonArray(returnData)];
+		return [returnData];
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Operations
+// ---------------------------------------------------------------------------
+
+interface OperationContext {
+	fn: IExecuteFunctions;
+	typeVersion: number;
+	suiteTalkBase: string;
+	restletBase: string;
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any
+	request: (options: IHttpRequestOptions) => Promise<any>;
+}
+
+function jsonParameter(
+	ctx: OperationContext,
+	name: string,
+	label: string,
+	i: number,
+	options: { allowArray?: boolean } = {},
+): IDataObject | IDataObject[] {
+	try {
+		return parseJsonInput(ctx.fn.getNodeParameter(name, i, '{}'), label, options);
+	} catch (error) {
+		throw new NodeOperationError(ctx.fn.getNode(), (error as Error).message, { itemIndex: i });
+	}
+}
+
+function requireParameter(ctx: OperationContext, name: string, label: string, i: number): string {
+	const value = String(ctx.fn.getNodeParameter(name, i, '') ?? '').trim();
+	if (!value) {
+		throw new NodeOperationError(ctx.fn.getNode(), `${label} is required`, { itemIndex: i });
+	}
+	return value;
+}
+
+/** v2 guard for the MAX_PAGES safety cap: fail loudly unless the user opted in */
+function reportTruncation(ctx: OperationContext, i: number, allowTruncated: boolean, rows: number): void {
+	if (ctx.typeVersion < 2) return;
+	const message = `Pagination stopped at the ${MAX_PAGES}-page safety limit after ${rows} rows while NetSuite reported more data.`;
+	if (!allowTruncated) {
+		throw new NodeOperationError(
+			ctx.fn.getNode(),
+			`${message} Narrow the query or use a Limit, or turn on "Allow Truncated Results" to accept partial results.`,
+			{ itemIndex: i },
+		);
+	}
+	if (typeof ctx.fn.addExecutionHints === 'function') {
+		ctx.fn.addExecutionHints({ message, type: 'warning', location: 'outputPane' });
+	} else {
+		ctx.fn.logger.warn(message);
+	}
+}
+
+async function executeRecord(ctx: OperationContext, operation: string, i: number): Promise<IDataObject[]> {
+	const { fn, suiteTalkBase, typeVersion } = ctx;
+	const isV2 = typeVersion >= 2;
+	const recordType = fn.getNodeParameter('recordType', i, '', { extractValue: true }) as string;
+	const recordUrl = `${suiteTalkBase}/record/v1/${recordType}`;
+	const refUrl = (id: string) => `${recordUrl}/${isV2 ? encodeRecordRef(id) : id}`;
+	const writeOptions = isV2 ? (fn.getNodeParameter('writeOptions', i, {}) as IDataObject) : {};
+
+	const finishWrite = async (response: unknown, fallbackId?: string): Promise<IDataObject[]> => {
+		const result = buildWriteResult(response, fallbackId);
+		if (writeOptions.returnFullRecord && result.id) {
+			return [(await ctx.request({ method: 'GET', url: refUrl(String(result.id)) })) as IDataObject];
+		}
+		return [result];
+	};
+
+	if (operation === 'get') {
+		const recordId = requireParameter(ctx, 'recordId', 'Record ID', i);
+		const additionalOptions = fn.getNodeParameter('additionalOptions', i, {}) as IDataObject;
+		const qs: IDataObject = {};
+		if (additionalOptions.fields) qs.fields = additionalOptions.fields;
+		if (additionalOptions.expandSubResources) qs.expandSubResources = 'true';
+		return [(await ctx.request({ method: 'GET', url: refUrl(recordId), qs })) as IDataObject];
+	}
+
+	if (operation === 'getAll') {
+		const returnAll = fn.getNodeParameter('recordReturnAll', i, false) as boolean;
+		const limit = returnAll ? NETSUITE_MAX_PAGE_SIZE : (fn.getNodeParameter('recordLimit', i, 1000) as number);
+
+		if (!isV2) {
+			// v1: unchanged link-following pagination
+			const qs: IDataObject = { limit };
+			const allRecords: IDataObject[] = [];
+			let nextUrl: string | undefined = recordUrl;
+			let pageCount = 0;
+			while (nextUrl && pageCount < MAX_PAGES) {
+				pageCount++;
+				const response = (await ctx.request({ method: 'GET', url: nextUrl, qs })) as IDataObject;
+				allRecords.push(...((response.items as IDataObject[]) || []));
+				if (!returnAll) {
+					nextUrl = undefined;
+				} else {
+					const links = (response.links as Array<{ rel: string; href: string }>) || [];
+					nextUrl = links.find((l) => l.rel === 'next')?.href;
+					if (nextUrl) Object.keys(qs).forEach((key) => delete qs[key]);
+				}
+			}
+			return allRecords;
+		}
+
+		const listOptions = fn.getNodeParameter('listOptions', i, {}) as IDataObject;
+		const { items, truncated } = await collectPages(
+			async (pageLimit, offset) => {
+				const response = (await ctx.request({
+					method: 'GET',
+					url: recordUrl,
+					qs: { limit: pageLimit, offset },
+				})) as IDataObject;
+				return { items: (response.items as IDataObject[]) || [], hasMore: Boolean(response.hasMore) };
+			},
+			{ returnAll, limit },
+		);
+		if (truncated) reportTruncation(ctx, i, Boolean(listOptions.allowTruncated), items.length);
+		return items;
+	}
+
+	if (operation === 'create') {
+		const body = jsonParameter(ctx, 'fields.jsonFields', 'Fields', i);
+		const response = await ctx.request({
+			method: 'POST',
+			url: recordUrl,
+			body,
+			headers: { 'Content-Type': 'application/json' },
+			...(isV2 ? { returnFullResponse: true } : {}),
+		});
+		if (!isV2) return response ? [response as IDataObject] : [];
+		return await finishWrite(response);
+	}
+
+	if (operation === 'update') {
+		const recordId = requireParameter(ctx, 'recordId', 'Record ID', i);
+		const body = jsonParameter(ctx, 'fields.jsonFields', 'Fields', i);
+		const response = await ctx.request({
+			method: 'PATCH',
+			url: refUrl(recordId),
+			body,
+			headers: { 'Content-Type': 'application/json' },
+			...(isV2 ? { returnFullResponse: true } : {}),
+		});
+		if (!isV2) return response ? [response as IDataObject] : [];
+		return await finishWrite(response, recordId);
+	}
+
+	if (operation === 'upsert') {
+		const externalIdValue = requireParameter(ctx, 'externalIdValue', 'External ID Value', i);
+		const externalIdField = isV2 ? 'externalid' : (fn.getNodeParameter('externalIdField', i) as string);
+		const body = jsonParameter(ctx, 'fields.jsonFields', 'Fields', i);
+		const response = await ctx.request({
+			method: 'PUT',
+			url: `${suiteTalkBase}/record/v1/${buildUpsertPath(recordType, externalIdValue, typeVersion, externalIdField)}`,
+			body,
+			headers: { 'Content-Type': 'application/json' },
+			...(isV2 ? { returnFullResponse: true } : {}),
+		});
+		if (!isV2) return response ? [response as IDataObject] : [];
+		return await finishWrite(response);
+	}
+
+	if (operation === 'delete') {
+		const recordId = requireParameter(ctx, 'recordId', 'Record ID', i);
+		await ctx.request({ method: 'DELETE', url: refUrl(recordId) });
+		return [{ success: true, id: recordId }];
+	}
+
+	throw new NodeOperationError(fn.getNode(), `Unsupported record operation: ${operation}`, { itemIndex: i });
+}
+
+async function executeSuiteQL(ctx: OperationContext, i: number): Promise<IDataObject[]> {
+	const { fn, suiteTalkBase } = ctx;
+	const queryTemplate = fn.getNodeParameter('queryTemplate', i, 'custom') as string;
+	const query =
+		queryTemplate === 'custom' ? (fn.getNodeParameter('query', i) as string) : SUITEQL_TEMPLATES[queryTemplate];
+	const returnAll = fn.getNodeParameter('returnAll', i, false) as boolean;
+	const limit = returnAll ? NETSUITE_MAX_PAGE_SIZE : (fn.getNodeParameter('limit', i, 50) as number);
+	const options = ctx.typeVersion >= 2 ? (fn.getNodeParameter('suiteqlOptions', i, {}) as IDataObject) : {};
+
+	const { items, truncated } = await collectPages(
+		async (pageLimit, offset) => {
+			const response = (await ctx.request({
+				method: 'POST',
+				url: `${suiteTalkBase}/query/v1/suiteql`,
+				qs: { limit: pageLimit, offset },
+				body: { q: query },
+				headers: { 'Content-Type': 'application/json', Prefer: 'transient' },
+			})) as IDataObject;
+			return { items: (response.items as IDataObject[]) || [], hasMore: Boolean(response.hasMore) };
+		},
+		{ returnAll, limit },
+	);
+	if (truncated) reportTruncation(ctx, i, Boolean(options.allowTruncated), items.length);
+	return items;
+}
+
+async function executeRestlet(ctx: OperationContext, operation: string, i: number): Promise<IDataObject[]> {
+	const { fn } = ctx;
+	const scriptId = fn.getNodeParameter('scriptId', i) as number | string;
+	const deployId = fn.getNodeParameter('deployId', i, 1) as number | string;
+	const method = operation.toUpperCase() as 'GET' | 'POST' | 'PUT' | 'DELETE';
+
+	const qs: IDataObject = { script: scriptId, deploy: deployId };
+	const additionalParams = fn.getNodeParameter('restletParams.parameter', i, []) as Array<{
+		name: string;
+		value: string;
+	}>;
+	for (const param of additionalParams) {
+		if (param.name) qs[param.name] = param.value;
+	}
+
+	const requestOptions: IHttpRequestOptions = {
+		method,
+		url: ctx.restletBase,
+		qs,
+		headers: { 'Content-Type': 'application/json' },
+	};
+	if (method === 'POST' || method === 'PUT') {
+		requestOptions.body = jsonParameter(ctx, 'restletBody', 'Restlet Body', i, { allowArray: true });
+	}
+
+	const response = (await ctx.request(requestOptions)) as IDataObject | IDataObject[] | undefined;
+	if (Array.isArray(response)) return response;
+	return response ? [response] : [];
 }

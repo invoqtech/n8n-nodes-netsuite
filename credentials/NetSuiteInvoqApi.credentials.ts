@@ -72,6 +72,16 @@ function normalizePem(raw: string): string {
 }
 
 /**
+ * Describe a private key for error messages without echoing any key material:
+ * only whether a PEM header was present and which key type it declares.
+ */
+export function describePrivateKey(raw: string): string {
+	const header = /-----BEGIN ([A-Z ]+)-----/.exec(String(raw ?? ''));
+	if (!header) return 'No PEM header was found in the key.';
+	return `PEM header found, key type "${header[1]}".`;
+}
+
+/**
  * Performs the full JWT signing + token exchange through n8n's own HTTP helper.
  * The form body is sent as a pre-encoded string so the signed client_assertion
  * reaches NetSuite byte for byte. Returns the raw access_token string.
@@ -128,10 +138,9 @@ async function exchangeForAccessToken(
 		});
 		jwt = `${signingInput}.${base64urlEncodeBuffer(signature)}`;
 	} catch (signError) {
-		const keyPreview = privateKey.substring(0, 40);
 		throw new Error(
-			`JWT signing failed (PS256). Check that Certificate Private Key is valid PEM format. ` +
-				`Key starts with: "${keyPreview}...". ` +
+			`JWT signing failed (PS256). ${describePrivateKey(rawPrivateKey)} ` +
+				`Check that Certificate Private Key holds the full RSA private key in PEM format. ` +
 				`Detail: ${(signError as Error).message}`,
 		);
 	}
@@ -286,7 +295,7 @@ export class NetSuiteInvoqApi implements ICredentialType {
 	test: ICredentialTestRequest = {
 		request: {
 			baseURL:
-				'=https://{{$credentials.accountId.toLowerCase().split("_").join("-")}}.suitetalk.api.netsuite.com',
+				'=https://{{$credentials.accountId.trim().toLowerCase().split("_").join("-")}}.suitetalk.api.netsuite.com',
 			// select= limits the catalog to one record type: a fast check of
 			// authentication and REST Web Services access, not the full catalog.
 			url: '/services/rest/record/v1/metadata-catalog',

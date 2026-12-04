@@ -17,6 +17,7 @@ import {
 	recordTypeProperty,
 	searchRecordTypes,
 	parseNetSuiteError,
+	resolveTriggerSource,
 	shiftTimestamp,
 	MAX_PAGES,
 	type TriggerState,
@@ -29,7 +30,8 @@ export class NetSuiteTrigger implements INodeType {
 		name: 'netSuiteTrigger',
 		icon: { light: 'file:netsuite.svg', dark: 'file:netsuite.dark.svg' },
 		group: ['trigger'],
-		version: 1,
+		version: [1, 2],
+		defaultVersion: 2,
 		polling: true,
 		subtitle: '={{$parameter["event"] + " on " + ($parameter["recordType"].value || $parameter["recordType"])}}',
 		description: 'Starts the workflow when NetSuite records are created or updated',
@@ -80,7 +82,8 @@ export class NetSuiteTrigger implements INodeType {
 					{
 						name: 'Record Updated',
 						value: 'updated',
-						description: 'Trigger when an existing record is modified (excludes newly created records)',
+						description:
+							'Trigger when an existing record is modified after it was created (version 2 also catches records created and then edited between two polls)',
 					},
 					{
 						name: 'Record Created or Updated',
@@ -105,6 +108,7 @@ export class NetSuiteTrigger implements INodeType {
 				type: 'collection',
 				placeholder: 'Add Option',
 				default: {},
+				displayOptions: { show: { '@version': [1] } },
 				options: [
 					{
 						displayName: 'Date Field (Created)',
@@ -140,6 +144,51 @@ export class NetSuiteTrigger implements INodeType {
 					},
 				],
 			},
+			{
+				displayName: 'Options',
+				name: 'options',
+				type: 'collection',
+				placeholder: 'Add Option',
+				default: {},
+				displayOptions: { show: { '@version': [{ _cnd: { gte: 2 } }] } },
+				options: [
+					{
+						displayName: 'Date Field (Created)',
+						name: 'dateCreatedField',
+						type: 'string',
+						default: '',
+						placeholder: 'datecreated',
+						description:
+							'The SuiteQL column holding the creation date. Leave empty to use datecreated, or createddate for transaction types.',
+					},
+					{
+						displayName: 'Date Field (Modified)',
+						name: 'dateModifiedField',
+						type: 'string',
+						default: '',
+						placeholder: 'lastmodifieddate',
+						description: 'The SuiteQL column holding the last modified date. Leave empty to use lastmodifieddate.',
+					},
+					{
+						displayName: 'Additional Filters',
+						name: 'additionalFilters',
+						type: 'string',
+						default: '',
+						placeholder: 'AND subsidiary = 1',
+						description: 'Additional SuiteQL WHERE clause fragment to narrow the polling scope (e.g., "AND subsidiary = 1")',
+					},
+					{
+						displayName: 'Manual Test Lookback (Hours)',
+						name: 'lookbackHours',
+						type: 'number',
+						default: 24,
+						description: 'When testing manually, how many hours before the most recent change in NetSuite to start from. Does not affect production polling.',
+						typeOptions: {
+							minValue: 1,
+						},
+					},
+				],
+			},
 		],
 	};
 
@@ -151,16 +200,24 @@ export class NetSuiteTrigger implements INodeType {
 
 	async poll(this: IPollFunctions): Promise<INodeExecutionData[][] | null> {
 		const webhookData = this.getWorkflowStaticData('node');
+		const typeVersion = this.getNode().typeVersion;
+		const isV2 = typeVersion >= 2;
 		const recordType = this.getNodeParameter('recordType', '', { extractValue: true }) as string;
 		const event = this.getNodeParameter('event') as string;
 		const returnFields = this.getNodeParameter('returnFields', '*') as string;
 		const options = this.getNodeParameter('options', {}) as IDataObject;
 
-		const dateCreatedField = (options.dateCreatedField as string) || 'datecreated';
-		const dateModifiedField = (options.dateModifiedField as string) || 'lastmodifieddate';
+		const source = resolveTriggerSource(
+			recordType,
+			{
+				createdField: options.dateCreatedField as string | undefined,
+				modifiedField: options.dateModifiedField as string | undefined,
+			},
+			typeVersion,
+		);
 		const additionalFilters = (options.additionalFilters as string) || '';
 		const lookbackHours = (options.lookbackHours as number) || 24;
-		const watermarkField = event === 'created' ? dateCreatedField : dateModifiedField;
+		const watermarkField = event === 'created' ? source.createdField : source.modifiedField;
 
 		const credentials = await this.getCredentials('netSuiteInvoqApi');
 		const suiteTalkBase = buildSuiteTalkBaseUrl(credentials.accountId as string);
@@ -185,7 +242,7 @@ export class NetSuiteTrigger implements INodeType {
 			// State saved by versions before 1.0.0 (lastTimeChecked) is replaced, not replayed.
 			let state = webhookData.trigger as TriggerState | undefined;
 			if (!state || !state.watermark) {
-				query = buildBaselineQuery(recordType, watermarkField);
+				query = buildBaselineQuery(source.table, watermarkField, source.typeCode);
 				const res = await runSuiteQL(query, 1, 0);
 				const items = (res.items as IDataObject[]) || [];
 				const latest = (items[0]?.[WM_COLUMN] as string) || EPOCH_WATERMARK;
@@ -198,15 +255,17 @@ export class NetSuiteTrigger implements INodeType {
 			}
 
 			query = buildTriggerQuery({
-				recordType,
+				recordType: source.table,
+				typeCode: source.typeCode,
+				typeVersion,
 				event,
 				fields: returnFields,
-				dateCreatedField,
-				dateModifiedField,
+				dateCreatedField: source.createdField,
+				dateModifiedField: source.modifiedField,
 				additionalFilters,
 				watermark: state.watermark,
 			});
-			this.logger.info(`NetSuite Trigger polling: ${query}`);
+			this.logger.debug(`NetSuite Trigger polling: ${query}`);
 
 			const rows: IDataObject[] = [];
 			let offset = 0;
@@ -227,7 +286,7 @@ export class NetSuiteTrigger implements INodeType {
 				delete webhookData.lastTimeChecked;
 			}
 
-			this.logger.info(`NetSuite Trigger found ${items.length} new record(s)`);
+			this.logger.debug(`NetSuite Trigger found ${items.length} new record(s)`);
 
 			const meta = {
 				query,
@@ -238,6 +297,7 @@ export class NetSuiteTrigger implements INodeType {
 			};
 
 			if (items.length > 0) {
+				if (isV2) return [this.helpers.returnJsonArray(items)];
 				return [this.helpers.returnJsonArray(items.map((item) => ({ ...item, _triggerMeta: meta })))];
 			}
 
