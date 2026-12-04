@@ -26,6 +26,7 @@ Both nodes are now versioned. Existing nodes stay on version 1 and keep their be
 - **Trigger event Record Deleted** (v2), from the SuiteQL `deletedrecord` table.
 - **Certificate resource** (v2, experimental) — list and revoke the integration's certificates.
 - **Automatic certificate rotation** (experimental, off by default) in the credential. See the README for when not to use it.
+  - The old certificate is revoked only on a later token refresh, after the new key is confirmed stored. If the new key was not stored (key set by an expression or external secret), the credential goes back to the old certificate and rotation switches itself off.
 - `SECURITY.md`, issue templates, Dependabot, a sandbox smoke-test workflow, and a write round trip in `scripts/smoke-test.mjs` (`NS_SMOKE_WRITE=1`).
 
 ### Changed

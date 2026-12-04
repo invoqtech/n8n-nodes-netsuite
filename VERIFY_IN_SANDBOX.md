@@ -210,3 +210,11 @@ working).
 
 **Check.** On the n8n version you run, follow item 13 step 3 and confirm the
 credential's Certificate ID changed after the first refresh.
+
+**Check (rollback guard).** On a throwaway integration, set the private key
+from an expression (or an external secret), enable rotation inside the renewal
+window and let two token refreshes happen. Expected: the first uploads a new
+certificate; the second cannot get a token with it, falls back to the previous
+Certificate ID, and switches rotation off. Workflows keep running, Certificate
+> Get Many shows a "rolled back" status, and one unused certificate is left in
+NetSuite to revoke by hand.
