@@ -14,13 +14,16 @@ import {
 	buildUpsertPath,
 	buildWriteResult,
 	collectPages,
+	DEFAULT_MAX_RETRIES,
 	encodeRecordRef,
 	MAX_PAGES,
 	NETSUITE_MAX_PAGE_SIZE,
 	parseJsonInput,
+	netSuiteRequest,
 	parseNetSuiteError,
 	recordTypeProperty,
 	searchRecordTypes,
+	shapeSuiteQlRow,
 	SUITEQL_TEMPLATES,
 } from './utils';
 
@@ -273,6 +276,22 @@ export class NetSuite implements INodeType {
 					show: {
 						resource: ['record'],
 						operation: ['upsert'],
+					},
+				},
+			},
+			{
+				displayName: 'External ID',
+				name: 'externalId',
+				type: 'string',
+				default: '',
+				placeholder: 'e.g. SHOPIFY-ORDER-1001',
+				description:
+					'Recommended for transactions. When set, the record is created with PUT /record/v1/{type}/eid:{value} instead of POST, which makes the call safe to retry: a repeated request finds the record created the first time instead of creating a duplicate. NetSuite stores the value as the record\'s External ID.',
+				displayOptions: {
+					show: {
+						'@version': [{ _cnd: { gte: 2 } }],
+						resource: ['record'],
+						operation: ['create'],
 					},
 				},
 			},
@@ -530,6 +549,14 @@ export class NetSuite implements INodeType {
 						default: false,
 						description: `Whether to return the rows read so far instead of failing when the ${MAX_PAGES}-page safety limit is reached`,
 					},
+					{
+						displayName: 'Convert Types',
+						name: 'convertTypes',
+						type: 'boolean',
+						default: false,
+						description:
+							"Whether to turn 'T' / 'F' into true / false and plain decimal strings (no leading zeros, exactly representable) into numbers. SuiteQL returns every value as a string.",
+					},
 				],
 			},
 
@@ -545,6 +572,7 @@ export class NetSuite implements INodeType {
 				description: 'The script ID of the Restlet deployment',
 				displayOptions: {
 					show: {
+						'@version': [1],
 						resource: ['restlet'],
 					},
 				},
@@ -557,6 +585,38 @@ export class NetSuite implements INodeType {
 				description: 'The deployment ID of the Restlet (usually 1)',
 				displayOptions: {
 					show: {
+						'@version': [1],
+						resource: ['restlet'],
+					},
+				},
+			},
+			{
+				displayName: 'Script ID',
+				name: 'scriptId',
+				type: 'string',
+				default: '',
+				required: true,
+				placeholder: 'customscript_my_restlet or 123',
+				description:
+					'The Restlet script: its script ID (customscript_...) or internal ID. Script IDs stay the same between sandbox and production.',
+				displayOptions: {
+					show: {
+						'@version': [{ _cnd: { gte: 2 } }],
+						resource: ['restlet'],
+					},
+				},
+			},
+			{
+				displayName: 'Deploy ID',
+				name: 'deployId',
+				type: 'string',
+				default: '1',
+				required: true,
+				placeholder: 'customdeploy_my_restlet or 1',
+				description: 'The deployment: its script ID (customdeploy_...) or internal ID',
+				displayOptions: {
+					show: {
+						'@version': [{ _cnd: { gte: 2 } }],
 						resource: ['restlet'],
 					},
 				},
@@ -609,6 +669,29 @@ export class NetSuite implements INodeType {
 					},
 				],
 			},
+			{
+				displayName: 'Request Options',
+				name: 'requestOptions',
+				type: 'collection',
+				placeholder: 'Add Option',
+				default: {},
+				displayOptions: {
+					show: {
+						'@version': [{ _cnd: { gte: 2 } }],
+					},
+				},
+				options: [
+					{
+						displayName: 'Max Retries',
+						name: 'maxRetries',
+						type: 'number',
+						default: DEFAULT_MAX_RETRIES,
+						typeOptions: { minValue: 0, maxValue: 10 },
+						description:
+							'How many times to retry a request NetSuite rejected for its concurrency limit (HTTP 429), honouring Retry-After. Reads, upserts and deletes are also retried on 502/503/504 and network errors; creates without an External ID and Restlet POST/PUT/DELETE are not. 0 disables retries.',
+					},
+				],
+			},
 		],
 	};
 
@@ -624,13 +707,19 @@ export class NetSuite implements INodeType {
 		const resource = this.getNodeParameter('resource', 0) as string;
 		const operation = this.getNodeParameter('operation', 0) as string;
 		const credentials = await this.getCredentials('netSuiteInvoqApi');
+		const typeVersion = this.getNode().typeVersion;
+		const maxRetries =
+			typeVersion >= 2
+				? (((this.getNodeParameter('requestOptions', 0, {}) as IDataObject).maxRetries as number | undefined) ??
+					DEFAULT_MAX_RETRIES)
+				: DEFAULT_MAX_RETRIES;
 		const ctx: OperationContext = {
 			fn: this,
-			typeVersion: this.getNode().typeVersion,
+			typeVersion,
 			suiteTalkBase: buildSuiteTalkBaseUrl(credentials.accountId as string),
 			restletBase: buildRestletBaseUrl(credentials.accountId as string),
-			request: async (options: IHttpRequestOptions) =>
-				await this.helpers.httpRequestWithAuthentication.call(this, 'netSuiteInvoqApi', options),
+			request: async (options: IHttpRequestOptions, idempotent?: boolean) =>
+				await netSuiteRequest.call(this, options, { idempotent, maxRetries }),
 		};
 
 		for (let i = 0; i < items.length; i++) {
@@ -683,8 +772,9 @@ interface OperationContext {
 	typeVersion: number;
 	suiteTalkBase: string;
 	restletBase: string;
+	/** idempotent: whether a 5xx / network failure may be retried (defaults from the method) */
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
-	request: (options: IHttpRequestOptions) => Promise<any>;
+	request: (options: IHttpRequestOptions, idempotent?: boolean) => Promise<any>;
 }
 
 function jsonParameter(
@@ -795,13 +885,32 @@ async function executeRecord(ctx: OperationContext, operation: string, i: number
 
 	if (operation === 'create') {
 		const body = jsonParameter(ctx, 'fields.jsonFields', 'Fields', i);
-		const response = await ctx.request({
-			method: 'POST',
-			url: recordUrl,
-			body,
-			headers: { 'Content-Type': 'application/json' },
-			...(isV2 ? { returnFullResponse: true } : {}),
-		});
+		const externalId = isV2 ? String(fn.getNodeParameter('externalId', i, '') ?? '').trim() : '';
+		if (externalId) {
+			// Idempotent create: an upsert on the external ID can be retried safely.
+			const response = await ctx.request(
+				{
+					method: 'PUT',
+					url: `${suiteTalkBase}/record/v1/${buildUpsertPath(recordType, externalId, typeVersion)}`,
+					body,
+					headers: { 'Content-Type': 'application/json' },
+					returnFullResponse: true,
+				},
+				true,
+			);
+			return await finishWrite(response);
+		}
+		// A plain POST is never retried on 5xx / network errors: it may already have created the record.
+		const response = await ctx.request(
+			{
+				method: 'POST',
+				url: recordUrl,
+				body,
+				headers: { 'Content-Type': 'application/json' },
+				...(isV2 ? { returnFullResponse: true } : {}),
+			},
+			false,
+		);
 		if (!isV2) return response ? [response as IDataObject] : [];
 		return await finishWrite(response);
 	}
@@ -809,13 +918,16 @@ async function executeRecord(ctx: OperationContext, operation: string, i: number
 	if (operation === 'update') {
 		const recordId = requireParameter(ctx, 'recordId', 'Record ID', i);
 		const body = jsonParameter(ctx, 'fields.jsonFields', 'Fields', i);
-		const response = await ctx.request({
-			method: 'PATCH',
-			url: refUrl(recordId),
-			body,
-			headers: { 'Content-Type': 'application/json' },
-			...(isV2 ? { returnFullResponse: true } : {}),
-		});
+		const response = await ctx.request(
+			{
+				method: 'PATCH',
+				url: refUrl(recordId),
+				body,
+				headers: { 'Content-Type': 'application/json' },
+				...(isV2 ? { returnFullResponse: true } : {}),
+			},
+			false,
+		);
 		if (!isV2) return response ? [response as IDataObject] : [];
 		return await finishWrite(response, recordId);
 	}
@@ -855,25 +967,37 @@ async function executeSuiteQL(ctx: OperationContext, i: number): Promise<IDataOb
 
 	const { items, truncated } = await collectPages(
 		async (pageLimit, offset) => {
-			const response = (await ctx.request({
-				method: 'POST',
-				url: `${suiteTalkBase}/query/v1/suiteql`,
-				qs: { limit: pageLimit, offset },
-				body: { q: query },
-				headers: { 'Content-Type': 'application/json', Prefer: 'transient' },
-			})) as IDataObject;
+			const response = (await ctx.request(
+				{
+					method: 'POST',
+					url: `${suiteTalkBase}/query/v1/suiteql`,
+					qs: { limit: pageLimit, offset },
+					body: { q: query },
+					headers: { 'Content-Type': 'application/json', Prefer: 'transient' },
+				},
+				true, // read-only query: safe to repeat
+			)) as IDataObject;
 			return { items: (response.items as IDataObject[]) || [], hasMore: Boolean(response.hasMore) };
 		},
 		{ returnAll, limit },
 	);
 	if (truncated) reportTruncation(ctx, i, Boolean(options.allowTruncated), items.length);
-	return items;
+	if (ctx.typeVersion < 2) return items;
+	const shape = { stripLinks: true, convertTypes: Boolean(options.convertTypes) };
+	return items.map((row) => shapeSuiteQlRow(row, shape));
 }
 
 async function executeRestlet(ctx: OperationContext, operation: string, i: number): Promise<IDataObject[]> {
 	const { fn } = ctx;
-	const scriptId = fn.getNodeParameter('scriptId', i) as number | string;
-	const deployId = fn.getNodeParameter('deployId', i, 1) as number | string;
+	let scriptId = fn.getNodeParameter('scriptId', i) as number | string;
+	let deployId = fn.getNodeParameter('deployId', i, 1) as number | string;
+	if (ctx.typeVersion >= 2) {
+		scriptId = String(scriptId ?? '').trim();
+		deployId = String(deployId ?? '').trim() || '1';
+		if (!scriptId) {
+			throw new NodeOperationError(fn.getNode(), 'Script ID is required', { itemIndex: i });
+		}
+	}
 	const method = operation.toUpperCase() as 'GET' | 'POST' | 'PUT' | 'DELETE';
 
 	const qs: IDataObject = { script: scriptId, deploy: deployId };
@@ -895,7 +1019,12 @@ async function executeRestlet(ctx: OperationContext, operation: string, i: numbe
 		requestOptions.body = jsonParameter(ctx, 'restletBody', 'Restlet Body', i, { allowArray: true });
 	}
 
-	const response = (await ctx.request(requestOptions)) as IDataObject | IDataObject[] | undefined;
+	// Restlets run arbitrary SuiteScript, so only GET is treated as safe to repeat
+	// after a 5xx or network error. 429 / concurrency errors are retried for all methods.
+	const response = (await ctx.request(requestOptions, method === 'GET')) as
+		| IDataObject
+		| IDataObject[]
+		| undefined;
 	if (Array.isArray(response)) return response;
 	return response ? [response] : [];
 }

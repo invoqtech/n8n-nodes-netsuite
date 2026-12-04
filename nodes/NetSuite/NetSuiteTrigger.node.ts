@@ -1,6 +1,5 @@
 import type {
 	IDataObject,
-	IHttpRequestOptions,
 	INodeExecutionData,
 	INodeType,
 	INodeTypeDescription,
@@ -19,7 +18,9 @@ import {
 	parseNetSuiteError,
 	resolveTriggerSource,
 	shiftTimestamp,
+	DEFAULT_MAX_RETRIES,
 	MAX_PAGES,
+	netSuiteRequest,
 	type TriggerState,
 	WM_COLUMN,
 } from './utils';
@@ -153,6 +154,14 @@ export class NetSuiteTrigger implements INodeType {
 				displayOptions: { show: { '@version': [{ _cnd: { gte: 2 } }] } },
 				options: [
 					{
+						displayName: 'Additional Filters',
+						name: 'additionalFilters',
+						type: 'string',
+						default: '',
+						placeholder: 'AND subsidiary = 1',
+						description: 'Additional SuiteQL WHERE clause fragment to narrow the polling scope (e.g., "AND subsidiary = 1")',
+					},
+					{
 						displayName: 'Date Field (Created)',
 						name: 'dateCreatedField',
 						type: 'string',
@@ -170,14 +179,6 @@ export class NetSuiteTrigger implements INodeType {
 						description: 'The SuiteQL column holding the last modified date. Leave empty to use lastmodifieddate.',
 					},
 					{
-						displayName: 'Additional Filters',
-						name: 'additionalFilters',
-						type: 'string',
-						default: '',
-						placeholder: 'AND subsidiary = 1',
-						description: 'Additional SuiteQL WHERE clause fragment to narrow the polling scope (e.g., "AND subsidiary = 1")',
-					},
-					{
 						displayName: 'Manual Test Lookback (Hours)',
 						name: 'lookbackHours',
 						type: 'number',
@@ -186,6 +187,15 @@ export class NetSuiteTrigger implements INodeType {
 						typeOptions: {
 							minValue: 1,
 						},
+					},
+					{
+						displayName: 'Max Retries',
+						name: 'maxRetries',
+						type: 'number',
+						default: DEFAULT_MAX_RETRIES,
+						typeOptions: { minValue: 0, maxValue: 10 },
+						description:
+							'How many times to retry a poll that NetSuite rejected for its concurrency limit (HTTP 429) or that failed with 502/503/504 or a network error. 0 disables retries.',
 					},
 				],
 			},
@@ -223,17 +233,24 @@ export class NetSuiteTrigger implements INodeType {
 		const suiteTalkBase = buildSuiteTalkBaseUrl(credentials.accountId as string);
 		const isManualRun = this.getMode() === 'manual';
 
+		const maxRetries = isV2
+			? ((options.maxRetries as number | undefined) ?? DEFAULT_MAX_RETRIES)
+			: DEFAULT_MAX_RETRIES;
 		const runSuiteQL = async (q: string, limit: number, offset: number) =>
-			(await this.helpers.httpRequestWithAuthentication.call(this, 'netSuiteInvoqApi', {
-				method: 'POST',
-				url: `${suiteTalkBase}/query/v1/suiteql`,
-				qs: { limit, offset },
-				body: { q },
-				headers: {
-					'Content-Type': 'application/json',
-					Prefer: 'transient',
+			(await netSuiteRequest.call(
+				this,
+				{
+					method: 'POST',
+					url: `${suiteTalkBase}/query/v1/suiteql`,
+					qs: { limit, offset },
+					body: { q },
+					headers: {
+						'Content-Type': 'application/json',
+						Prefer: 'transient',
+					},
 				},
-			} as IHttpRequestOptions)) as IDataObject;
+				{ idempotent: true, maxRetries },
+			)) as IDataObject;
 
 		let query = '';
 		try {
