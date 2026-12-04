@@ -233,6 +233,18 @@ test('phase B with a stored key that is not the rotated one never revokes', asyn
 	assert.equal(out.previousCertificateId, '');
 	assert.equal(out.certificateExpiresAt, '', 'expiry is re-learned for the certificate really in use');
 	assert.match(out.rotationStatus, /Did not revoke/);
+	assert.equal(out.rotationEnabled, false, 'no hourly re-rotation loop');
+});
+
+test('new certificate ID saved but key not saved: rolls back to the old certificate and switches rotation off', async () => {
+	const { deps, log, fake } = mockDeps({ mintNewFails: true });
+	const out = await c.preAuthenticateWithRotation(phaseB(fake, { privateKey: oldKey }), deps);
+	assert.deepEqual(log, ['mint:new', 'mint:old'], 'nothing uploaded or revoked');
+	assert.equal(out.accessToken, 'token-old');
+	assert.equal(out.certificateId, 'old');
+	assert.equal(out.previousCertificateId, '');
+	assert.equal(out.rotationEnabled, false);
+	assert.match(out.rotationStatus, /rolled back/);
 });
 
 test('a failing token with the current key fails as before (no rotation attempted)', async () => {

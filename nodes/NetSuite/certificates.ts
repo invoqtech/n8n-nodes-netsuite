@@ -409,12 +409,36 @@ export async function preAuthenticateWithRotation(
 ): Promise<IDataObject> {
 	const now = deps.now ? deps.now() : Date.now();
 	const stamp = new Date(now).toISOString();
-	const accessToken = await deps.mintToken({ certificateId: creds.certificateId, privateKey: creds.privateKey });
+	const previous = String(creds.previousCertificateId ?? '').trim();
+	const canRollBack =
+		Boolean(creds.rotationEnabled) && Boolean(previous) && previous !== String(creds.certificateId).trim();
+	const current = deps.mintToken({ certificateId: creds.certificateId, privateKey: creds.privateKey });
+	// Without a pending rotation a token failure surfaces exactly as before.
+	const accessToken = canRollBack ? await current.catch(() => undefined) : await current;
+	if (accessToken === undefined) {
+		// A rotation saved the new certificate ID but not the new private key
+		// (n8n does not overwrite a field whose stored value is an expression).
+		// The old certificate has not been revoked yet, so go back to it and
+		// switch rotation off rather than leave the credential unusable.
+		const rolledBack = await deps
+			.mintToken({ certificateId: previous, privateKey: creds.privateKey })
+			.catch(() => undefined);
+		// Neither certificate works: report the failure for the current one.
+		if (rolledBack === undefined) return { accessToken: await current };
+		return {
+			accessToken: rolledBack,
+			certificateId: previous,
+			previousCertificateId: '',
+			rotatedKeyFingerprint: '',
+			certificateExpiresAt: '',
+			rotationEnabled: false,
+			rotationStatus: `${stamp} Rotation rolled back and switched off: the new private key was not saved (is the key an expression or external secret?). Back on certificate ${previous}; revoke unused certificate ${creds.certificateId} in NetSuite.`,
+		};
+	}
 	if (!creds.rotationEnabled) return { accessToken };
 
 	const clientId = creds.consumerKey;
 	const call = (options: IHttpRequestOptions) => deps.request(options, accessToken);
-	const previous = String(creds.previousCertificateId ?? '').trim();
 
 	// ---- Phase B: finish a rotation -----------------------------------------
 	if (previous) {
@@ -432,7 +456,8 @@ export async function preAuthenticateWithRotation(
 				previousCertificateId: '',
 				rotatedKeyFingerprint: '',
 				certificateExpiresAt: '',
-				rotationStatus: `${stamp} Did not revoke certificate ${previous}: the stored private key or certificate ID is not the rotated one. Revoke it in NetSuite by hand once you have confirmed which certificate is in use.`,
+				rotationEnabled: false,
+				rotationStatus: `${stamp} Rotation switched off. Did not revoke certificate ${previous}: the stored private key or certificate ID is not the rotated one. Revoke the unused certificate in NetSuite by hand once you have confirmed which one is in use.`,
 			};
 		}
 		try {
