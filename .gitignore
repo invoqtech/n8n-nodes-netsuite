@@ -18,6 +18,7 @@ node_modules
 
 # Test files with credentials
 test-connection.mjs
+!.env.example
 
 # OS files
 .DS_Store
