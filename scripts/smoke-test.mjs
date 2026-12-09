@@ -163,7 +163,21 @@ if (process.env.NS_SMOKE_WRITE === '1') {
 	const recordBase = `${base}/record/v1/customer`;
 	const upsertUrl = `${base}/record/v1/${u.buildUpsertPath('customer', externalId, 2)}`;
 	const body = { companyName: `n8n smoke ${externalId}` };
-	if (process.env.NS_SMOKE_SUBSIDIARY) body.subsidiary = { id: process.env.NS_SMOKE_SUBSIDIARY };
+	// OneWorld accounts require a subsidiary. NS_SMOKE_SUBSIDIARY wins; otherwise
+	// reuse the subsidiary of the newest customer, if the account has one.
+	let subsidiary = process.env.NS_SMOKE_SUBSIDIARY;
+	if (!subsidiary) {
+		try {
+			const newest = (await suiteql('SELECT id FROM customer ORDER BY lastmodifieddate DESC', 1)).items?.[0]?.id;
+			if (newest) {
+				const r = await authed({ method: 'GET', url: `${recordBase}/${newest}`, qs: { fields: 'subsidiary' } });
+				subsidiary = r?.subsidiary?.id;
+			}
+		} catch {
+			// not a OneWorld account, or the role cannot read it: create without one
+		}
+	}
+	if (subsidiary) body.subsidiary = { id: String(subsidiary) };
 	const json = { 'Content-Type': 'application/json' };
 
 	const created = await step(`W1. Create customer by upsert to eid:${externalId} (204 + Location)`, async () => {
