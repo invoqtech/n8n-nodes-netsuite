@@ -173,23 +173,41 @@ const probe = async (fn) => {
 	}
 };
 
-await step(`9. Paging: SuiteQL and ${recordType} collection, limit 1000 + offset`, async () => {
+await step('9. Paging: SuiteQL and a record collection, limit 1000 + offset', async () => {
 	const max = u.NETSUITE_MAX_PAGE_SIZE;
-	const q = `SELECT id FROM ${recordType} ORDER BY id`;
-	const p1 = await suiteql(q, max, 0);
-	if ((p1.items || []).length < max) return `only ${(p1.items || []).length} ${recordType} rows: paging not checked`;
+	// SuiteQL: the first table with more than two pages of rows
+	let q;
+	let p1;
+	for (const table of [recordType, u.TRANSACTION_TABLE, 'item', 'entity']) {
+		q = `SELECT id FROM ${table} ORDER BY id`;
+		p1 = await probe(() => suiteql(q, max, 0));
+		if (typeof p1 !== 'string' && (p1.items || []).length === max) break;
+		p1 = undefined;
+	}
+	if (!p1) return 'no table with 1000+ rows: paging not checked';
 	if (p1.hasMore !== true) throw new Error(`full first page but hasMore is ${p1.hasMore}`);
 	const p2 = await suiteql(q, max, max);
 	const firstIds = new Set(p1.items.map((i) => String(i.id)));
-	if ((p2.items || []).some((i) => firstIds.has(String(i.id)))) throw new Error('page 2 repeats rows of page 1');
-	const col = await authed({ method: 'GET', url: `${base}/record/v1/${recordType}`, qs: { limit: max, offset: max } });
+	if ((p2.items || []).some((i) => firstIds.has(String(i.id)))) throw new Error('SuiteQL page 2 repeats rows of page 1');
 	// Informational: what NetSuite does outside the assumptions the node relies on
 	const over = await probe(async () => `accepted, ${(await suiteql(q, max + 1, 0)).items.length} rows`);
 	const unaligned = await probe(async () => `accepted, ${(await suiteql(q, max, 500)).items.length} rows`);
-	return (
-		`SuiteQL page 2: ${p2.items.length} rows, hasMore ${p2.hasMore}; collection offset ${max}: ${(col.items || []).length} rows, ` +
-		`hasMore ${col.hasMore}, totalResults ${col.totalResults ?? 'n/a'}; limit ${max + 1}: ${over}; offset 500 with limit ${max}: ${unaligned}`
-	);
+
+	// Record collection: the first type with more than one page of records
+	let collection = 'no record type with 1000+ records: collection paging not checked';
+	for (const type of [recordType, 'invoice', 'salesOrder', 'journalEntry', 'vendorBill', 'customerPayment']) {
+		const url = `${base}/record/v1/${type}`;
+		const c1 = await probe(() => authed({ method: 'GET', url, qs: { limit: max, offset: 0 } }));
+		if (typeof c1 === 'string' || (c1.items || []).length < max) continue;
+		if (c1.hasMore !== true) throw new Error(`${type}: full first page but hasMore is ${c1.hasMore}`);
+		const c2 = await authed({ method: 'GET', url, qs: { limit: max, offset: max } });
+		const seen = new Set(c1.items.map((i) => String(i.id)));
+		if ((c2.items || []).some((i) => seen.has(String(i.id)))) throw new Error(`${type}: page 2 repeats records of page 1`);
+		const overC = await probe(async () => `accepted, ${((await authed({ method: 'GET', url, qs: { limit: max + 1 } })).items || []).length} records`);
+		collection = `${type} collection page 2: ${(c2.items || []).length} records, hasMore ${c2.hasMore}, totalResults ${c1.totalResults ?? 'n/a'}; limit ${max + 1}: ${overC}`;
+		break;
+	}
+	return `${q}: page 2 has ${p2.items.length} rows, hasMore ${p2.hasMore}; limit ${max + 1}: ${over}; offset 500 with limit ${max}: ${unaligned}. ${collection}`;
 });
 
 await step('10. Record collection filter q (email START_WITH "a")', async () => {
