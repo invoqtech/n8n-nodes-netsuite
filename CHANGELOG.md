@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [1.1.0] - Unreleased
+## [1.1.0] - 2026-12-09
 
 Both nodes are now versioned. Existing nodes stay on version 1 and keep their behaviour; new nodes are version 2. Changes marked (v2) apply to version 2 only. Items that depend on NetSuite behaviour not yet checked against a live account are listed in `VERIFY_IN_SANDBOX.md`.
 
