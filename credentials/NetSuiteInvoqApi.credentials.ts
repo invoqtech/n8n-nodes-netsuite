@@ -256,6 +256,15 @@ export class NetSuiteInvoqApi implements ICredentialType {
 			default: '',
 		},
 		{
+			displayName: 'Max Concurrent Requests',
+			name: 'maxConcurrentRequests',
+			type: 'number',
+			default: 0,
+			typeOptions: { minValue: 0 },
+			description:
+				'How many requests to this account may run at the same time from this n8n instance; further requests wait their turn. 0 means no limit. NetSuite rejects requests above the account\'s concurrency limit and asks for a 60 second wait, so set this just under that limit (Setup > Integration > Integration Governance). With queue-mode workers the limit applies to each worker separately.',
+		},
+		{
 			displayName: 'Automatic Certificate Rotation (Experimental)',
 			name: 'rotationEnabled',
 			type: 'boolean',

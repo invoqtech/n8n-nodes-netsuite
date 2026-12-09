@@ -551,6 +551,100 @@ export async function requestWithRetry<T>(send: () => Promise<T>, opts: RetryOpt
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Per-account concurrency limit
+//
+// NetSuite caps parallel requests per account and answers the excess with
+// HTTP 429 and Retry-After: 60, so staying under the cap is far cheaper than
+// retrying. The limit is opt-in (credential field Max Concurrent Requests) and
+// is shared by every node and execution in this n8n process that uses the
+// same account. It cannot see other processes: with queue-mode workers the
+// effective total is the limit times the number of workers.
+// ---------------------------------------------------------------------------
+
+/** After this long in the queue a request goes ahead anyway, so a stuck request can never block the account */
+export const SLOT_WAIT_MAX_MS = 5 * 60 * 1000;
+const SLOT_WAIT_STEP_MS = 1000;
+
+export interface ConcurrencyLimit {
+	/** Normalized account ID the limit applies to */
+	key: string;
+	/** Requests allowed in flight at once; 0 or less means no limit */
+	max: number;
+}
+
+interface AccountSlots {
+	active: number;
+	waiting: Array<() => void>;
+}
+
+const accountSlots = new Map<string, AccountSlots>();
+
+/** Read the limit from a credential; undefined when it is off */
+export function concurrencyLimitFor(credentials: IDataObject): ConcurrencyLimit | undefined {
+	const max = Math.floor(Number(credentials.maxConcurrentRequests ?? 0));
+	if (!Number.isFinite(max) || max < 1) return undefined;
+	return { key: normalizeAccountId(String(credentials.accountId ?? '').trim()), max };
+}
+
+/** Requests in flight and queued for an account (for tests and logs) */
+export function slotUsage(key: string): { active: number; waiting: number } {
+	const slots = accountSlots.get(key);
+	return { active: slots?.active ?? 0, waiting: slots?.waiting.length ?? 0 };
+}
+
+/**
+ * Run `fn` while holding one of the account's slots, waiting in arrival order
+ * when all are taken. The slot is released whether `fn` succeeds or throws.
+ */
+export async function withAccountSlot<T>(
+	limit: ConcurrencyLimit | undefined,
+	fn: () => Promise<T>,
+	opts: { maxWaitMs?: number; onTimeout?: (waitedMs: number) => void } = {},
+): Promise<T> {
+	if (!limit || limit.max < 1) return await fn();
+	let slots = accountSlots.get(limit.key);
+	if (!slots) {
+		slots = { active: 0, waiting: [] };
+		accountSlots.set(limit.key, slots);
+	}
+	const state = slots;
+	if (state.active >= limit.max) {
+		const maxWaitMs = opts.maxWaitMs ?? SLOT_WAIT_MAX_MS;
+		let woken = false;
+		let wake: () => void = () => {};
+		const turn = new Promise<void>((resolve) => {
+			wake = () => {
+				woken = true;
+				resolve();
+			};
+		});
+		state.waiting.push(wake);
+		// Wait in short steps so no long timer outlives the request
+		for (let waited = 0; !woken && waited < maxWaitMs; waited += SLOT_WAIT_STEP_MS) {
+			await Promise.race([turn, sleep(Math.min(SLOT_WAIT_STEP_MS, maxWaitMs - waited))]);
+		}
+		if (!woken) {
+			// Fail open: take a slot beyond the limit instead of waiting forever
+			const at = state.waiting.indexOf(wake);
+			if (at >= 0) state.waiting.splice(at, 1);
+			state.active++;
+			opts.onTimeout?.(maxWaitMs);
+		}
+	} else {
+		state.active++;
+	}
+	try {
+		return await fn();
+	} finally {
+		const next = state.waiting.shift();
+		// Hand the slot straight to the next waiter; otherwise free it
+		if (next) next();
+		else state.active--;
+		if (state.active === 0 && state.waiting.length === 0) accountSlots.delete(limit.key);
+	}
+}
+
 type RequestContext = IExecuteFunctions | IPollFunctions | ILoadOptionsFunctions;
 
 /**
@@ -562,12 +656,23 @@ type RequestContext = IExecuteFunctions | IPollFunctions | ILoadOptionsFunctions
 export async function netSuiteRequest(
 	this: RequestContext,
 	options: IHttpRequestOptions,
-	retry: { maxRetries?: number; idempotent?: boolean } = {},
+	retry: { maxRetries?: number; idempotent?: boolean; concurrency?: ConcurrencyLimit } = {},
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 ): Promise<any> {
 	const idempotent = retry.idempotent ?? isIdempotentMethod(options.method);
 	return await requestWithRetry(
-		async () => await this.helpers.httpRequestWithAuthentication.call(this, 'netSuiteInvoqApi', options),
+		// The slot covers one attempt: it is free again while a retry waits
+		async () =>
+			await withAccountSlot(
+				retry.concurrency,
+				async () => await this.helpers.httpRequestWithAuthentication.call(this, 'netSuiteInvoqApi', options),
+				{
+					onTimeout: (waitedMs) =>
+						this.logger.warn(
+							`NetSuite request ${options.method ?? 'GET'} ${options.url} waited ${waitedMs} ms for a free slot and is sent anyway`,
+						),
+				},
+			),
 		{
 			maxRetries: retry.maxRetries,
 			idempotent,
@@ -647,12 +752,20 @@ const CATALOG_TTL_MS = 6 * 60 * 60 * 1000;
 const catalogCache = new Map<string, { at: number; types: string[] }>();
 const catalogInFlight = new Map<string, Promise<string[]>>();
 
-async function fetchCatalog(context: ILoadOptionsFunctions, accountId: string): Promise<string[]> {
-	const response = (await netSuiteRequest.call(context, {
-		method: 'GET',
-		url: `${buildSuiteTalkBaseUrl(accountId)}/record/v1/metadata-catalog`,
-		headers: { Prefer: 'transient' },
-	})) as IDataObject;
+async function fetchCatalog(
+	context: ILoadOptionsFunctions,
+	accountId: string,
+	concurrency?: ConcurrencyLimit,
+): Promise<string[]> {
+	const response = (await netSuiteRequest.call(
+		context,
+		{
+			method: 'GET',
+			url: `${buildSuiteTalkBaseUrl(accountId)}/record/v1/metadata-catalog`,
+			headers: { Prefer: 'transient' },
+		},
+		{ concurrency },
+	)) as IDataObject;
 	const names = ((response?.items as Array<{ name?: string }>) || [])
 		.map((item) => item.name)
 		.filter((name): name is string => Boolean(name));
@@ -668,7 +781,7 @@ export async function getRecordTypeNames(context: ILoadOptionsFunctions): Promis
 
 	let pending = catalogInFlight.get(accountId);
 	if (!pending) {
-		pending = fetchCatalog(context, accountId)
+		pending = fetchCatalog(context, accountId, concurrencyLimitFor(credentials))
 			.then((types) => {
 				if (types.length) catalogCache.set(accountId, { at: Date.now(), types });
 				return types;

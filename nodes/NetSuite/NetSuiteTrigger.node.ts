@@ -14,15 +14,16 @@ import {
 	buildDeletedRecordQuery,
 	buildSuiteTalkBaseUrl,
 	buildTriggerQuery,
-	EPOCH_WATERMARK,
-	recordTypeProperty,
-	searchRecordTypes,
-	parseNetSuiteError,
-	resolveTriggerSource,
-	shiftTimestamp,
+	concurrencyLimitFor,
 	DEFAULT_MAX_RETRIES,
+	EPOCH_WATERMARK,
 	MAX_PAGES,
 	netSuiteRequest,
+	parseNetSuiteError,
+	recordTypeProperty,
+	resolveTriggerSource,
+	searchRecordTypes,
+	shiftTimestamp,
 	type TriggerState,
 	WM_COLUMN,
 } from './utils';
@@ -277,6 +278,7 @@ export class NetSuiteTrigger implements INodeType {
 		const maxRetries = isV2
 			? ((options.maxRetries as number | undefined) ?? DEFAULT_MAX_RETRIES)
 			: DEFAULT_MAX_RETRIES;
+		const concurrency = concurrencyLimitFor(credentials);
 		const runSuiteQL = async (q: string, limit: number, offset: number) =>
 			(await netSuiteRequest.call(
 				this,
@@ -290,7 +292,7 @@ export class NetSuiteTrigger implements INodeType {
 						Prefer: 'transient',
 					},
 				},
-				{ idempotent: true, maxRetries },
+				{ idempotent: true, maxRetries, concurrency },
 			)) as IDataObject;
 
 		let query = '';

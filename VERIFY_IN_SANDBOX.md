@@ -29,7 +29,7 @@ assumption.
 
 | # | Item | Status |
 |---|---|---|
-| 1 | Write responses: 204 + `Location` ending in the internal ID, also for upsert | Confirmed (PUT and PATCH; POST and Transform not run) |
+| 1 | Write responses: 204 + `Location` ending in the internal ID, also for upsert | Confirmed for POST, PATCH and PUT, also through the node itself (Create, Get, Get Many with a filter, Update, Create or Update, Delete: [run 48381732850](https://github.com/invoqtech/n8n-nodes-netsuite/actions/runs/48381732850)). Transform not run |
 | 2 | Upsert URL `eid:` creates, then updates the same record | Confirmed; external IDs with a space or `/` not run |
 | 3 | Idempotent create retries | Confirmed (two PUTs, one internal ID) |
 | 4 | Page size and paging | Confirmed for SuiteQL (`transaction`) and a record collection (`invoice`): limit 1000 + offset, `hasMore`, no repeated rows. Limit 1001 is rejected (`INVALID_PARAMETER`) and an offset that is not a multiple of the limit is rejected (`INVALID_OFFSET`), so the one-page-size-per-run rule is required |
@@ -40,7 +40,7 @@ assumption.
 | 8 | Deleted records | Confirmed for customer: `recordtypeid` = `customer`, `type` = `CUSTOMER`, and the trigger's type filter matches the row. A sales order was not deleted |
 | 9 | Transform | Open |
 | 10 | Sublist replace options | Open |
-| 11 | Concurrency errors and Retry-After | Confirmed: HTTP 429 with `o:errorCode` `CONCURRENCY_LIMIT_EXCEEDED` and `Retry-After: 60`; the node retries it. 2 of 25 parallel SuiteQL calls were rejected |
+| 11 | Concurrency errors and Retry-After | Confirmed: HTTP 429 with `o:errorCode` `CONCURRENCY_LIMIT_EXCEEDED` and `Retry-After: 60`; the node retries it. 2 of 25 parallel SuiteQL calls were rejected; with Max Concurrent Requests 3 none of the same 25 was |
 | 12 | Restlet string IDs | Open (needs a deployed Restlet) |
 | 13 | Certificate API | Open |
 | 14 | preAuthentication persistence | Open |
@@ -50,8 +50,9 @@ Also confirmed: a GET for a missing record returns HTTP 404 with
 (`companyName`, `externalId`).
 
 Consequence of item 11: NetSuite asks for a 60 second wait, so one rejected
-request holds its item for a minute per retry. Keep parallel executions under
-the account's concurrency limit instead of relying on retries.
+request holds its item for a minute per retry. Set **Max Concurrent Requests**
+on the credential just under the account's concurrency limit instead of
+relying on retries.
 
 ---
 

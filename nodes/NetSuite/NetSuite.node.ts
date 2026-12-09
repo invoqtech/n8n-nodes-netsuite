@@ -17,6 +17,7 @@ import {
 	buildWriteQs,
 	buildWriteResult,
 	collectByKey,
+	concurrencyLimitFor,
 	collectPages,
 	readTotalResults,
 	SUITEQL_MAX_ROWS,
@@ -926,13 +927,14 @@ export class NetSuite implements INodeType {
 				? (((this.getNodeParameter('requestOptions', 0, {}) as IDataObject).maxRetries as number | undefined) ??
 					DEFAULT_MAX_RETRIES)
 				: DEFAULT_MAX_RETRIES;
+		const concurrency = concurrencyLimitFor(credentials);
 		const ctx: OperationContext = {
 			fn: this,
 			typeVersion,
 			suiteTalkBase: buildSuiteTalkBaseUrl(credentials.accountId as string),
 			restletBase: buildRestletBaseUrl(credentials.accountId as string),
 			request: async (options: IHttpRequestOptions, idempotent?: boolean) =>
-				await netSuiteRequest.call(this, options, { idempotent, maxRetries }),
+				await netSuiteRequest.call(this, options, { idempotent, maxRetries, concurrency }),
 		};
 
 		for (let i = 0; i < items.length; i++) {
