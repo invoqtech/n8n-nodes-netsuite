@@ -16,7 +16,10 @@ import {
 	buildUpsertPath,
 	buildWriteQs,
 	buildWriteResult,
+	collectByKey,
 	collectPages,
+	readTotalResults,
+	SUITEQL_MAX_ROWS,
 	DEFAULT_MAX_RETRIES,
 	encodeRecordRef,
 	MAX_PAGES,
@@ -577,7 +580,7 @@ export class NetSuite implements INodeType {
 						name: 'allowTruncated',
 						type: 'boolean',
 						default: false,
-						description: `Whether to return the rows read so far instead of failing when the ${MAX_PAGES}-page safety limit is reached`,
+						description: `Whether to return the rows read so far instead of failing when the ${MAX_PAGES}-page safety limit or NetSuite's 100,000-row cap per query is reached`,
 					},
 					{
 						displayName: 'Fetch Full Records',
@@ -749,7 +752,7 @@ export class NetSuite implements INodeType {
 						name: 'allowTruncated',
 						type: 'boolean',
 						default: false,
-						description: `Whether to return the rows read so far instead of failing when the ${MAX_PAGES}-page safety limit is reached`,
+						description: `Whether to return the rows read so far instead of failing when the ${MAX_PAGES}-page safety limit or NetSuite's 100,000-row cap per query is reached`,
 					},
 					{
 						displayName: 'Convert Types',
@@ -758,6 +761,14 @@ export class NetSuite implements INodeType {
 						default: false,
 						description:
 							"Whether to turn 'T' / 'F' into true / false and plain decimal strings (no leading zeros, exactly representable) into numbers. SuiteQL returns every value as a string.",
+					},
+					{
+						displayName: 'Page By Column',
+						name: 'pageByColumn',
+						type: 'string',
+						default: '',
+						description:
+							'Needed to read more than 100,000 rows: NetSuite stops every query there. Enter a column of the result that is a unique whole number, such as the internal ID. The query is then read in order of that column, in as many passes as needed. A query with a join must still return each value of this column once.',
 					},
 				],
 			},
@@ -1021,6 +1032,34 @@ function reportTruncation(ctx: OperationContext, i: number, allowTruncated: bool
 	}
 }
 
+/**
+ * NetSuite ended the result early although it reported more rows (its
+ * per-query row cap). v2 fails unless the user opted in; v1 keeps returning
+ * the rows it got, with a warning, as it always did.
+ */
+function reportCap(
+	ctx: OperationContext,
+	i: number,
+	allowTruncated: boolean,
+	rows: number,
+	totalResults: number | undefined,
+	advice: string,
+): void {
+	const message = `NetSuite returned ${rows} of ${totalResults ?? 'more'} rows and then stopped: it serves at most ${SUITEQL_MAX_ROWS} rows per query.`;
+	if (ctx.typeVersion >= 2 && !allowTruncated) {
+		throw new NodeOperationError(
+			ctx.fn.getNode(),
+			`${message} ${advice}, or turn on "Allow Truncated Results" to accept partial results.`,
+			{ itemIndex: i },
+		);
+	}
+	if (typeof ctx.fn.addExecutionHints === 'function') {
+		ctx.fn.addExecutionHints({ message: `${message} ${advice}.`, type: 'warning', location: 'outputPane' });
+	} else {
+		ctx.fn.logger.warn(message);
+	}
+}
+
 async function executeRecord(ctx: OperationContext, operation: string, i: number): Promise<IDataObject[]> {
 	const { fn, suiteTalkBase, typeVersion } = ctx;
 	const isV2 = typeVersion >= 2;
@@ -1078,18 +1117,32 @@ async function executeRecord(ctx: OperationContext, operation: string, i: number
 
 		const listOptions = fn.getNodeParameter('listOptions', i, {}) as IDataObject;
 		const q = String(listOptions.q ?? '').trim();
-		const { items, truncated } = await collectPages(
+		const { items, truncated, capped, totalResults } = await collectPages(
 			async (pageLimit, offset) => {
 				const response = (await ctx.request({
 					method: 'GET',
 					url: recordUrl,
 					qs: { limit: pageLimit, offset, ...(q ? { q } : {}) },
 				})) as IDataObject;
-				return { items: (response.items as IDataObject[]) || [], hasMore: Boolean(response.hasMore) };
+				return {
+					items: (response.items as IDataObject[]) || [],
+					hasMore: Boolean(response.hasMore),
+					totalResults: readTotalResults(response),
+				};
 			},
 			{ returnAll, limit },
 		);
 		if (truncated) reportTruncation(ctx, i, Boolean(listOptions.allowTruncated), items.length);
+		if (capped) {
+			reportCap(
+				ctx,
+				i,
+				Boolean(listOptions.allowTruncated),
+				items.length,
+				totalResults,
+				'Narrow the list with "Filter (q)", or use the SuiteQL resource with "Page By Column"',
+			);
+		}
 		if (!listOptions.fetchFullRecords) return items;
 		const full: IDataObject[] = [];
 		for (const item of items) {
@@ -1215,23 +1268,50 @@ async function executeSuiteQL(ctx: OperationContext, i: number): Promise<IDataOb
 	const limit = returnAll ? NETSUITE_MAX_PAGE_SIZE : (fn.getNodeParameter('limit', i, 50) as number);
 	const options = ctx.typeVersion >= 2 ? (fn.getNodeParameter('suiteqlOptions', i, {}) as IDataObject) : {};
 
-	const { items, truncated } = await collectPages(
-		async (pageLimit, offset) => {
-			const response = (await ctx.request(
-				{
-					method: 'POST',
-					url: `${suiteTalkBase}/query/v1/suiteql`,
-					qs: { limit: pageLimit, offset },
-					body: { q: query },
-					headers: { 'Content-Type': 'application/json', Prefer: 'transient' },
+	const fetchPage = async (q: string, pageLimit: number, offset: number) => {
+		const response = (await ctx.request(
+			{
+				method: 'POST',
+				url: `${suiteTalkBase}/query/v1/suiteql`,
+				qs: { limit: pageLimit, offset },
+				body: { q },
+				headers: { 'Content-Type': 'application/json', Prefer: 'transient' },
+			},
+			true, // read-only query: safe to repeat
+		)) as IDataObject;
+		return {
+			items: (response.items as IDataObject[]) || [],
+			hasMore: Boolean(response.hasMore),
+			totalResults: readTotalResults(response),
+		};
+	};
+
+	const pageByColumn = String(options.pageByColumn ?? '').trim();
+	const result = pageByColumn
+		? await collectByKey(fetchPage, {
+				query,
+				keyColumn: pageByColumn,
+				returnAll,
+				limit,
+				fail: (message) => {
+					throw new NodeOperationError(fn.getNode(), message, { itemIndex: i });
 				},
-				true, // read-only query: safe to repeat
-			)) as IDataObject;
-			return { items: (response.items as IDataObject[]) || [], hasMore: Boolean(response.hasMore) };
-		},
-		{ returnAll, limit },
-	);
+			})
+		: await collectPages(async (pageLimit, offset) => await fetchPage(query, pageLimit, offset), { returnAll, limit });
+	const { items, truncated, capped, totalResults } = result;
 	if (truncated) reportTruncation(ctx, i, Boolean(options.allowTruncated), items.length);
+	if (capped) {
+		reportCap(
+			ctx,
+			i,
+			Boolean(options.allowTruncated),
+			items.length,
+			totalResults,
+			ctx.typeVersion >= 2
+				? 'Set the option "Page By Column" to a unique whole-number column of the result (for example id) to read all rows'
+				: 'Add a WHERE clause that splits the data into ranges of at most 100,000 rows, or use a version 2 node with "Page By Column"',
+		);
+	}
 	if (ctx.typeVersion < 2) return items;
 	const shape = { stripLinks: true, convertTypes: Boolean(options.convertTypes) };
 	return items.map((row) => shapeSuiteQlRow(row, shape));

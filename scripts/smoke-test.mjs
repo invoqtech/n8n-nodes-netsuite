@@ -238,31 +238,44 @@ await step('11. "Record Updated": never-edited records have modified = created',
 	return `${await count('customer', u.DEFAULT_CREATED_FIELD)}; ${await count(u.TRANSACTION_TABLE, u.TRANSACTION_CREATED_FIELD)}`;
 });
 
-await step('12. SuiteQL result cap: what happens at and past row 100,000', async () => {
+await step('12. SuiteQL 100,000-row cap: detected, and key-based paging continues past it', async () => {
 	const max = u.NETSUITE_MAX_PAGE_SIZE;
-	const q = `SELECT id FROM ${u.TRANSACTION_TABLE} ORDER BY id`;
-	const first = await suiteql(q, max, 0);
-	if (!(Number(first.totalResults) > 100000)) return `transaction has ${first.totalResults ?? '?'} rows: cap not reachable`;
-	const at = async (offset) =>
-		probe(async () => {
-			const r = await suiteql(q, max, offset);
-			return `${(r.items || []).length} rows, hasMore ${r.hasMore}, totalResults ${r.totalResults}`;
-		});
-	// keyset: continue after the last id of the page that ends at row 100,000
-	const lastPage = await probe(() => suiteql(q, max, 99000));
-	let keyset = 'not run';
-	if (typeof lastPage !== 'string' && lastPage.items?.length) {
-		const lastId = Number(lastPage.items[lastPage.items.length - 1].id);
-		keyset = await probe(async () => {
-			const r = await suiteql(`SELECT id FROM ${u.TRANSACTION_TABLE} WHERE id > ${lastId} ORDER BY id`, max, 0);
-			return `${(r.items || []).length} rows, first id ${r.items?.[0]?.id} (after ${lastId}), totalResults ${r.totalResults}`;
-		});
-	}
-	const wrapped = await probe(async () => {
-		const r = await suiteql(`SELECT * FROM (SELECT id, tranid FROM ${u.TRANSACTION_TABLE}) x WHERE x.id > 0 ORDER BY x.id`, 5, 0);
-		return `${(r.items || []).length} rows`;
+	const cap = u.SUITEQL_MAX_ROWS;
+	const q = `SELECT id FROM ${u.TRANSACTION_TABLE}`;
+	const page = async (query, limit, offset) => {
+		const r = await suiteql(query, limit, offset);
+		return { items: r.items || [], hasMore: Boolean(r.hasMore), totalResults: u.readTotalResults(r) };
+	};
+	const first = await page(u.buildKeysetQuery(q, 'id'), max, 0);
+	if (!(first.totalResults > cap)) return `transaction has ${first.totalResults ?? '?'} rows: cap not reachable`;
+	// The last page NetSuite serves: the node's cap detection must fire here
+	const tail = await u.collectPages(async (limit, offset) => page(u.buildKeysetQuery(q, 'id'), limit, cap - max + offset), {
+		returnAll: true,
+		limit: max,
+		rowCap: max,
 	});
-	return `totalResults ${first.totalResults}; offset 99000: ${await at(99000)}; offset 100000: ${await at(100000)}; offset 101000: ${await at(101000)}; keyset after row 100,000: ${keyset}; wrapped subquery with key filter: ${wrapped}`;
+	if (!tail.capped) throw new Error(`cap not detected: hasMore false expected with totalResults ${tail.totalResults} at row ${cap}`);
+	const past = await probe(async () => `accepted, ${(await suiteql(q, max, cap)).items.length} rows`);
+	if (!past.startsWith('rejected')) throw new Error(`offset ${cap} was expected to be rejected, but: ${past}`);
+	// Continue after the last key, as "Page By Column" does
+	const lastId = tail.items[tail.items.length - 1].id;
+	const next = await page(u.buildKeysetQuery(q, 'id', lastId), max, 0);
+	if (!next.items.length) throw new Error('no rows after the cap');
+	if (!(BigInt(next.items[0].id) > BigInt(lastId))) throw new Error(`first id after the cap is ${next.items[0].id}, not above ${lastId}`);
+	if (next.totalResults !== first.totalResults - cap) {
+		throw new Error(`rows after the cap: ${next.totalResults}, expected ${first.totalResults - cap}`);
+	}
+	let full = '';
+	if (process.env.NS_SMOKE_FULL_READ === '1') {
+		const started = Date.now();
+		const all = await u.collectByKey(page, { query: q, keyColumn: 'id', returnAll: true, limit: max });
+		const unique = new Set(all.items.map((i) => i.id)).size;
+		if (unique !== all.items.length || Math.abs(all.items.length - first.totalResults) > 50) {
+			throw new Error(`full read returned ${all.items.length} rows (${unique} unique), expected about ${first.totalResults}`);
+		}
+		full = `; full read: ${all.items.length} unique rows in ${all.pages} requests, ${Math.round((Date.now() - started) / 1000)}s`;
+	}
+	return `${first.totalResults} rows; capped at ${cap} (offset ${cap}: ${past}); ${next.totalResults} rows remain after id ${lastId}${full}`;
 });
 
 if (process.env.NS_SMOKE_WRITE === '1') {

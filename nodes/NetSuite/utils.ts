@@ -890,33 +890,164 @@ export function pageSizeFor(returnAll: boolean, limit: number): number {
 export interface Page {
 	items: IDataObject[];
 	hasMore: boolean;
+	/** Row count NetSuite reports for the whole query, when it sends one */
+	totalResults?: number;
+}
+
+/**
+ * NetSuite serves at most this many rows of one SuiteQL query. At the last
+ * page it answers hasMore: false although totalResults is larger, and any
+ * further offset is rejected (observed in a sandbox, see VERIFY_IN_SANDBOX.md).
+ */
+export const SUITEQL_MAX_ROWS = 100000;
+
+export interface CollectResult {
+	items: IDataObject[];
+	/** The page cap stopped the loop while more data existed */
+	truncated: boolean;
+	/** NetSuite said "no more pages" although totalResults is larger than what it served */
+	capped: boolean;
+	totalResults?: number;
+	pages: number;
 }
 
 /**
  * Fetch pages until `limit` rows are collected (or all rows with returnAll),
- * the API reports no more data, or `maxPages` is reached. `truncated` is true
- * only when the page cap stopped the loop while more data existed.
+ * the API reports no more data, or `maxPages` is reached.
  */
 export async function collectPages(
 	fetchPage: (limit: number, offset: number) => Promise<Page>,
-	opts: { returnAll: boolean; limit: number; maxPages?: number },
-): Promise<{ items: IDataObject[]; truncated: boolean; pages: number }> {
+	opts: { returnAll: boolean; limit: number; maxPages?: number; rowCap?: number },
+): Promise<CollectResult> {
 	const pageSize = pageSizeFor(opts.returnAll, opts.limit);
+	const rowCap = opts.rowCap ?? SUITEQL_MAX_ROWS;
 	const target = opts.returnAll ? Infinity : Math.max(1, Math.floor(Number(opts.limit)) || 1);
 	const maxPages = opts.maxPages ?? MAX_PAGES;
 	const items: IDataObject[] = [];
 	let offset = 0;
 	let pages = 0;
+	let totalResults: number | undefined;
 	for (;;) {
-		if (pages >= maxPages) return { items, truncated: true, pages };
+		if (pages >= maxPages) return { items, truncated: true, capped: false, totalResults, pages };
 		pages++;
 		const page = await fetchPage(pageSize, offset);
+		if (page.totalResults !== undefined && Number.isFinite(page.totalResults)) totalResults = page.totalResults;
 		items.push(...page.items);
 		if (items.length >= target) {
 			items.length = target;
-			return { items, truncated: false, pages };
+			return { items, truncated: false, capped: false, totalResults, pages };
 		}
-		if (!page.hasMore || page.items.length === 0) return { items, truncated: false, pages };
+		if (!page.hasMore || page.items.length === 0) {
+			// Only at the cap: below it a smaller count just means rows were
+			// deleted while paging.
+			const capped = totalResults !== undefined && totalResults > items.length && items.length >= rowCap;
+			return { items, truncated: false, capped, totalResults, pages };
+		}
 		offset += page.items.length;
+	}
+}
+
+/** totalResults of a NetSuite list response as a number, if present */
+export function readTotalResults(response: IDataObject): number | undefined {
+	if (response.totalResults === undefined || response.totalResults === null) return undefined;
+	const n = Number(response.totalResults);
+	return Number.isFinite(n) ? n : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Key-based paging for SuiteQL results beyond SUITEQL_MAX_ROWS
+// ---------------------------------------------------------------------------
+
+const KEY_COLUMN_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const KEY_VALUE_PATTERN = /^-?(0|[1-9]\d*)$/;
+
+/** How a problem with the key column is raised; the node passes a NodeOperationError thrower */
+export type KeyFailure = (message: string) => never;
+const failWithError: KeyFailure = (message) => {
+	throw new Error(message);
+};
+
+/**
+ * Wrap a query so its rows come ordered by `keyColumn`, optionally only the
+ * rows after `after`. The key must be a unique whole-number column of the
+ * query's result, such as the internal ID.
+ */
+export function buildKeysetQuery(
+	query: string,
+	keyColumn: string,
+	after?: string | number,
+	fail: KeyFailure = failWithError,
+): string {
+	const key = String(keyColumn).trim();
+	if (!KEY_COLUMN_PATTERN.test(key)) {
+		return fail(`Page By Column must be a plain column name of the query's result (got "${keyColumn}")`);
+	}
+	const inner = String(query).trim().replace(/\s*;+\s*$/, '');
+	let where = '';
+	if (after !== undefined) {
+		if (!KEY_VALUE_PATTERN.test(String(after))) {
+			return fail(`Page By Column "${key}" must hold whole numbers; found "${String(after)}"`);
+		}
+		where = ` WHERE ns_page.${key} > ${String(after)}`;
+	}
+	return `SELECT * FROM (${inner}) ns_page${where} ORDER BY ns_page.${key}`;
+}
+
+/**
+ * Read a SuiteQL query in chunks of up to SUITEQL_MAX_ROWS rows. Each chunk is
+ * paged by offset; when NetSuite caps a chunk, the next one starts after the
+ * last key read. Fails if the key is missing, not a whole number, or not
+ * strictly increasing, because rows would then be skipped or repeated.
+ */
+export async function collectByKey(
+	fetchPage: (query: string, limit: number, offset: number) => Promise<Page>,
+	opts: {
+		query: string;
+		keyColumn: string;
+		returnAll: boolean;
+		limit: number;
+		maxPages?: number;
+		rowCap?: number;
+		fail?: KeyFailure;
+	},
+): Promise<CollectResult> {
+	const fail = opts.fail ?? failWithError;
+	const key = String(opts.keyColumn).trim();
+	const target = opts.returnAll ? Infinity : Math.max(1, Math.floor(Number(opts.limit)) || 1);
+	const maxPages = opts.maxPages ?? MAX_PAGES;
+	const items: IDataObject[] = [];
+	let pages = 0;
+	let after: string | undefined;
+	let last: bigint | undefined;
+	let grandTotal: number | undefined;
+	for (;;) {
+		const chunk = await collectPages(
+			async (limit, offset) => await fetchPage(buildKeysetQuery(opts.query, key, after, fail), limit, offset),
+			// The original limit keeps one page size for the whole run; the
+			// total is trimmed below.
+			{ returnAll: opts.returnAll, limit: opts.limit, maxPages: maxPages - pages, rowCap: opts.rowCap },
+		);
+		pages += chunk.pages;
+		if (grandTotal === undefined && chunk.totalResults !== undefined) grandTotal = chunk.totalResults;
+		for (const row of chunk.items) {
+			const raw = row[key] ?? row[key.toLowerCase()];
+			if (raw === undefined || raw === null || !KEY_VALUE_PATTERN.test(String(raw))) {
+				return fail(
+					`Page By Column "${key}" must be a whole-number column of the query's result; found ${raw === undefined || raw === null ? 'no value' : `"${String(raw)}"`}`,
+				);
+			}
+			const value = BigInt(String(raw));
+			if (last !== undefined && value <= last) {
+				return fail(`Page By Column "${key}" must be unique: value ${String(raw)} is repeated or out of order`);
+			}
+			last = value;
+			if (items.length < target) items.push(row);
+		}
+		if (items.length >= target) return { items, truncated: false, capped: false, totalResults: grandTotal, pages };
+		if (chunk.truncated) return { items, truncated: true, capped: false, totalResults: grandTotal, pages };
+		if (!chunk.capped || chunk.items.length === 0 || last === undefined) {
+			return { items, truncated: false, capped: false, totalResults: grandTotal, pages };
+		}
+		after = last.toString();
 	}
 }

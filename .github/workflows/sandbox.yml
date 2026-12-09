@@ -15,6 +15,10 @@ on:
         description: 'Also exceed the concurrency limit on purpose to record how NetSuite reports it'
         type: boolean
         default: false
+      full_read:
+        description: 'Also read every transaction with key-based paging (about 200 requests)'
+        type: boolean
+        default: false
       record_type:
         description: 'Record type for the read checks'
         default: 'customer'
@@ -71,5 +75,6 @@ jobs:
           # repository variable NS_SMOKE_WRITE=1 for nightly runs.
           NS_SMOKE_WRITE: ${{ (inputs.write || vars.NS_SMOKE_WRITE == '1') && '1' || '0' }}
           NS_SMOKE_BURST: ${{ inputs.burst && '1' || '0' }}
+          NS_SMOKE_FULL_READ: ${{ inputs.full_read && '1' || '0' }}
           RECORD_TYPE: ${{ inputs.record_type || 'customer' }}
         run: node scripts/smoke-test.mjs "$RECORD_TYPE"
