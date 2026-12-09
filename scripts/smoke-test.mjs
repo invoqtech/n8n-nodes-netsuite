@@ -238,6 +238,33 @@ await step('11. "Record Updated": never-edited records have modified = created',
 	return `${await count('customer', u.DEFAULT_CREATED_FIELD)}; ${await count(u.TRANSACTION_TABLE, u.TRANSACTION_CREATED_FIELD)}`;
 });
 
+await step('12. SuiteQL result cap: what happens at and past row 100,000', async () => {
+	const max = u.NETSUITE_MAX_PAGE_SIZE;
+	const q = `SELECT id FROM ${u.TRANSACTION_TABLE} ORDER BY id`;
+	const first = await suiteql(q, max, 0);
+	if (!(Number(first.totalResults) > 100000)) return `transaction has ${first.totalResults ?? '?'} rows: cap not reachable`;
+	const at = async (offset) =>
+		probe(async () => {
+			const r = await suiteql(q, max, offset);
+			return `${(r.items || []).length} rows, hasMore ${r.hasMore}, totalResults ${r.totalResults}`;
+		});
+	// keyset: continue after the last id of the page that ends at row 100,000
+	const lastPage = await probe(() => suiteql(q, max, 99000));
+	let keyset = 'not run';
+	if (typeof lastPage !== 'string' && lastPage.items?.length) {
+		const lastId = Number(lastPage.items[lastPage.items.length - 1].id);
+		keyset = await probe(async () => {
+			const r = await suiteql(`SELECT id FROM ${u.TRANSACTION_TABLE} WHERE id > ${lastId} ORDER BY id`, max, 0);
+			return `${(r.items || []).length} rows, first id ${r.items?.[0]?.id} (after ${lastId}), totalResults ${r.totalResults}`;
+		});
+	}
+	const wrapped = await probe(async () => {
+		const r = await suiteql(`SELECT * FROM (SELECT id, tranid FROM ${u.TRANSACTION_TABLE}) x WHERE x.id > 0 ORDER BY x.id`, 5, 0);
+		return `${(r.items || []).length} rows`;
+	});
+	return `totalResults ${first.totalResults}; offset 99000: ${await at(99000)}; offset 100000: ${await at(100000)}; offset 101000: ${await at(101000)}; keyset after row 100,000: ${keyset}; wrapped subquery with key filter: ${wrapped}`;
+});
+
 if (process.env.NS_SMOKE_WRITE === '1') {
 	const externalId = `n8n-smoke-${Date.now()}`;
 	const recordBase = `${base}/record/v1/customer`;
