@@ -11,6 +11,10 @@ on:
       recordType:
         description: 'Record type to exercise'
         default: 'customer'
+      write:
+        description: 'Also run the upsert round trip (creates and deletes one test customer)'
+        type: boolean
+        default: false
   schedule:
     - cron: '17 3 * * *'
 
@@ -45,5 +49,5 @@ jobs:
           fi
           key="$RUNNER_TEMP/ns.pem"
           umask 077; printf '%s\n' "$NS_PRIVATE_KEY" > "$key"
-          NS_PRIVATE_KEY_FILE="$key" node scripts/smoke-test.mjs "${{ inputs.recordType || 'customer' }}"
+          NS_PRIVATE_KEY_FILE="$key" node scripts/smoke-test.mjs "${{ inputs.recordType || 'customer' }}" ${{ inputs.write && '--write' || '' }}
           rm -f "$key"
