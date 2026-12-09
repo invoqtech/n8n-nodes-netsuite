@@ -44,7 +44,7 @@ jobs:
             echo "::notice::NetSuite sandbox secrets are not configured; skipping the smoke test."
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: steps.secrets.outputs.present == 'true'
 
       - name: Set up Node.js
