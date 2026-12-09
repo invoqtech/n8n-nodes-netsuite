@@ -26,7 +26,7 @@ concurrency:
 
 jobs:
   smoke:
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-2
     env:
       NS_ACCOUNT_ID: ${{ secrets.NS_ACCOUNT_ID }}
       NS_CONSUMER_KEY: ${{ secrets.NS_CONSUMER_KEY }}
