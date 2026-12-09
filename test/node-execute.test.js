@@ -84,7 +84,7 @@ test('record update PATCHes the record', async () => {
 	assert.deepEqual(calls[0].body, { email: 'x@y.z' });
 });
 
-test('record upsert PUTs to the NetSuite external ID path (eid:VALUE)', { todo: 'BUG: upsert builds /customer/externalid=VALUE; NetSuite expects /customer/eid:VALUE' }, async () => {
+test('record upsert PUTs to the NetSuite external ID path (eid:VALUE)', async () => {
 	// NetSuite REST upsert: PUT /record/v1/{type}/eid:{externalId}
 	const { calls } = await run({
 		params: rec('upsert', { externalIdField: 'externalid', externalIdValue: 'CUST-1', fields: { jsonFields: '{}' } }),
@@ -94,7 +94,7 @@ test('record upsert PUTs to the NetSuite external ID path (eid:VALUE)', { todo: 
 	assert.equal(calls[0].url, `${REST}/record/v1/customer/eid:CUST-1`);
 });
 
-test('record upsert URL-encodes the external ID', { todo: 'BUG: external ID is not URL-encoded' }, async () => {
+test('record upsert URL-encodes the external ID', async () => {
 	const { calls } = await run({
 		params: rec('upsert', { externalIdField: 'externalid', externalIdValue: 'A/B C', fields: { jsonFields: '{}' } }),
 		responses: [{}],
@@ -144,7 +144,7 @@ test('suiteql return all pages by offset until hasMore is false', async () => {
 	assert.equal(json.length, 2003);
 });
 
-test('suiteql return all stops on an empty page even if hasMore stays true', { todo: 'BUG: empty page with hasMore=true loops up to MAX_PAGES (500 calls)' }, async () => {
+test('suiteql return all stops on an empty page even if hasMore stays true', async () => {
 	const { calls } = await run({
 		params: { resource: 'suiteql', operation: 'execute', queryTemplate: 'custom', query: 'SELECT 1', returnAll: true },
 		responses: [{ items: [{ a: 1 }], hasMore: true }, { items: [], hasMore: true }],
@@ -214,22 +214,22 @@ const NS_404 = () => netsuiteHttpError(404, nsErrorBody(404, 'Record not found',
 const NS_401 = () => netsuiteHttpError(401, nsErrorBody(401, 'Unauthorized', 'INVALID_LOGIN', 'Invalid login attempt.'));
 const NS_429 = () => netsuiteHttpError(429, nsErrorBody(429, 'Too Many Requests', 'SSS_REQUEST_LIMIT_EXCEEDED', 'Request limit exceeded.'));
 
-test('a NetSuite 404 surfaces the NetSuite error code and detail', { todo: 'BUG: parseNetSuiteError expects JSON in error.description; n8n gives a plain string, so o:errorDetails are lost' }, async () => {
+test('a NetSuite 404 surfaces the NetSuite error code and detail', async () => {
 	const { json } = await run({ continueOnFail: true, params: rec('get', { recordId: '999' }), responses: [NS_404()] });
 	assert.match(json[0].error, /NONEXISTENT_ID/);
 });
 
-test('a NetSuite 404 adds the "record not found" hint', { todo: 'BUG: parseNetSuiteError compares httpCode to numbers; n8n sets it as a string ("404")' }, async () => {
+test('a NetSuite 404 adds the "record not found" hint', async () => {
 	const { json } = await run({ continueOnFail: true, params: rec('get', { recordId: '999' }), responses: [NS_404()] });
 	assert.match(json[0].error, /Record or resource not found/);
 });
 
-test('a NetSuite 401 adds the M2M credential hint', { todo: 'BUG: same string-vs-number httpCode comparison' }, async () => {
+test('a NetSuite 401 adds the M2M credential hint', async () => {
 	const { json } = await run({ continueOnFail: true, params: rec('get', { recordId: '1' }), responses: [NS_401()] });
 	assert.match(json[0].error, /Authentication failed/);
 });
 
-test('a concurrency limit (429 SSS_REQUEST_LIMIT_EXCEEDED) is identifiable', { todo: 'BUG: NetSuite error code lost (see 404 case); no 429 handling' }, async () => {
+test('a concurrency limit (429 SSS_REQUEST_LIMIT_EXCEEDED) is identifiable', async () => {
 	const { json } = await run({ continueOnFail: true, params: rec('get', { recordId: '1' }), responses: [NS_429()] });
 	assert.match(json[0].error, /SSS_REQUEST_LIMIT_EXCEEDED/);
 });
@@ -239,4 +239,25 @@ test('without continueOnFail an API error stops the node with the item index', a
 		run({ params: rec('get', { recordId: '999' }), responses: [NS_404()] }),
 		(e) => e.name === 'NodeOperationError' && e.context?.itemIndex === 0,
 	);
+});
+
+test('record upsert rejects a match field other than externalid without calling NetSuite', async () => {
+	await assert.rejects(
+		run({ params: rec('upsert', { externalIdField: 'custentity_code', externalIdValue: 'X', fields: { jsonFields: '{}' } }) }),
+		/External ID only/,
+	);
+});
+
+test('error parsing still reads a JSON body passed as a description string', () => {
+	const { parseNetSuiteError } = require('../dist/nodes/NetSuite/utils.js');
+	const err = Object.assign(new Error('boom'), {
+		description: JSON.stringify(nsErrorBody(400, 'Bad Request', 'USER_ERROR', 'Invalid field value.')),
+		statusCode: 400,
+	});
+	assert.match(parseNetSuiteError(err), /^USER_ERROR: Invalid field value\. — Check that field names/);
+});
+
+test('error parsing keeps the original message when there is no NetSuite body', () => {
+	const { parseNetSuiteError } = require('../dist/nodes/NetSuite/utils.js');
+	assert.equal(parseNetSuiteError(new Error('socket hang up')), 'socket hang up');
 });

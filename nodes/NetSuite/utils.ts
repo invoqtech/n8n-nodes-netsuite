@@ -140,37 +140,58 @@ export function formatNetSuiteDate(date: Date): string {
 // Error parsing
 // ---------------------------------------------------------------------------
 
-export function parseNetSuiteError(error: unknown): string {
-	let errorMessage = (error as Error).message;
+/** Find NetSuite's JSON error body wherever n8n put it (NodeApiError, Axios, raw) */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function findNetSuiteErrorBody(err: any): IDataObject | undefined {
+	const candidates = [
+		err?.context?.data,
+		err?.cause?.response?.data,
+		err?.response?.data,
+		err?.response?.body,
+		err?.description,
+	];
+	for (const c of candidates) {
+		if (!c) continue;
+		if (typeof c === 'object') return c as IDataObject;
+		if (typeof c === 'string') {
+			try {
+				const parsed = JSON.parse(c);
+				if (parsed && typeof parsed === 'object') return parsed as IDataObject;
+			} catch {
+				// not JSON
+			}
+		}
+	}
+	return undefined;
+}
 
+export function parseNetSuiteError(error: unknown): string {
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	const err = error as any;
-	if (err.description) {
-		try {
-			const errBody = JSON.parse(err.description as string) as IDataObject;
-			if (errBody['o:errorDetails']) {
-				// eslint-disable-next-line @typescript-eslint/no-explicit-any
-				const details = errBody['o:errorDetails'] as any[];
-				if (Array.isArray(details) && details.length > 0) {
-					errorMessage = details
-						.map(
-							// eslint-disable-next-line @typescript-eslint/no-explicit-any
-							(d: any) =>
-								`${(d['o:errorCode'] as string) || 'ERROR'}: ${(d.detail as string) || (d.message as string) || ''}`,
-						)
-						.join('; ');
-				}
-			} else if (errBody.title) {
-				errorMessage = `${errBody.title as string}: ${(errBody.detail as string) || (errBody['o:errorCode'] as string) || ''}`;
-			}
-		} catch {
-			// Response is not JSON, keep original error message
+	let errorMessage = (err?.message as string) || String(error);
+
+	const errBody = findNetSuiteErrorBody(err);
+	if (errBody) {
+		const details = errBody['o:errorDetails'];
+		if (Array.isArray(details) && details.length > 0) {
+			errorMessage = details
+				.map(
+					// eslint-disable-next-line @typescript-eslint/no-explicit-any
+					(d: any) =>
+						`${(d['o:errorCode'] as string) || 'ERROR'}: ${(d.detail as string) || (d.message as string) || ''}`,
+				)
+				.join('; ');
+		} else if (errBody.title) {
+			errorMessage = `${errBody.title as string}: ${(errBody.detail as string) || (errBody['o:errorCode'] as string) || ''}`;
 		}
 	}
 
+	// n8n reports the status as a string ("404"); other paths use numbers
+	const statusCode = Number(
+		err?.httpCode ?? err?.statusCode ?? err?.cause?.response?.status ?? err?.response?.status ?? errBody?.status,
+	);
+
 	// Add contextual help for common error codes
-	// eslint-disable-next-line @typescript-eslint/no-explicit-any
-	const statusCode = (error as any).statusCode || (error as any).httpCode;
 	if (statusCode === 400) {
 		errorMessage += ' — Check that field names and values match NetSuite\'s expected format for this record type.';
 	} else if (statusCode === 401) {
@@ -179,6 +200,8 @@ export function parseNetSuiteError(error: unknown): string {
 		errorMessage += ' — This typically requires role/permission configuration in NetSuite. For help, visit invoqtech.com';
 	} else if (statusCode === 404) {
 		errorMessage += ' — Record or resource not found. Verify the record type and ID exist in your NetSuite account.';
+	} else if (statusCode === 429) {
+		errorMessage += ' — NetSuite concurrency limit reached. Reduce parallel executions or retry later.';
 	}
 
 	return errorMessage;
