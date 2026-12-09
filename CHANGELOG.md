@@ -20,6 +20,7 @@ Both nodes are now versioned. Existing nodes stay on version 1 and keep their be
 
 ### Added
 - **Retries** — HTTP 429 and NetSuite concurrency errors are retried with `Retry-After` or exponential back-off; 502/503/504 and network errors only for requests that are safe to repeat. Record creates and Restlet POSTs are never repeated after a timeout. **Max Retries** option (v2).
+- **Max Concurrent Requests** (credential, off by default) — requests to one account from this n8n instance wait their turn above the number set, instead of being rejected by NetSuite with a 60 second wait. Checked in a sandbox: 25 parallel queries, 2 rejected without the limit, none with it.
 - **Idempotent create** (v2) — optional **External ID** on Create sends an upsert to `eid:{value}`, which is safe to retry.
 - **Record > Transform** (v2), **Filter (q)** and **Fetch Full Records** on Get Many (v2), **Replace Sublists** and **Replace Selected Fields** on writes (v2).
 - **SuiteQL Page By Column** (v2) — reads results beyond 100,000 rows: the query is ordered by a unique whole-number column such as `id` and read in passes, each starting after the last value. Checked in a sandbox: 191,696 rows in 192 requests.

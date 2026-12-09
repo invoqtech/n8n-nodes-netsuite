@@ -191,6 +191,7 @@ Polls with SuiteQL at the interval you set and emits new or changed records.
 Every request goes through one helper that:
 
 - retries **HTTP 429** and NetSuite **concurrency limit** errors (`CONCURRENCY_LIMIT_EXCEEDED`, `REQUEST_LIMIT_EXCEEDED`) for any request, waiting for `Retry-After` when NetSuite sends it, otherwise about 1 s, 2 s, 4 s … (with jitter, at most 30 s);
+  NetSuite answers the concurrency limit with `Retry-After: 60`, so each retry costs a minute. To stay under the limit instead, set **Max Concurrent Requests** on the credential: requests to that account from this n8n instance then wait their turn. It is off by default (0) and applies per n8n process, so with queue-mode workers divide the account's limit by the number of workers;
 - retries **502 / 503 / 504** and network errors only when repeating is safe: Get, Get Many, SuiteQL, Create or Update, Create with External ID, Delete, Restlet GET;
 - never repeats a plain Create, an Update (PATCH), a Transform or a Restlet POST/PUT/DELETE after a timeout or 5xx: the first attempt may have succeeded, and a duplicate financial transaction is worse than a failed execution.
 
@@ -243,6 +244,7 @@ The certificate API's response formats could not be verified; see [VERIFY_IN_SAN
 | `… The role mapped to this certificate is missing a permission…` (403) | Add the permission from [NetSuite setup](#netsuite-setup) |
 | `Pagination stopped at the 500-page safety limit…` | Narrow the query or set a Limit, or turn on Allow Truncated Results |
 | `NetSuite returned 100000 of … rows and then stopped…` | Set SuiteQL option Page By Column (for example `id`), narrow the query, or turn on Allow Truncated Results |
+| `429` / `CONCURRENCY_LIMIT_EXCEEDED`, runs stall for a minute | Set **Max Concurrent Requests** on the credential just under the account's limit (Setup > Integration > Integration Governance) |
 | A version 1 trigger never fires on a transaction type | Use a version 2 trigger, which polls the `transaction` table |
 
 `scripts/smoke-test.mjs` checks a sandbox without n8n.
