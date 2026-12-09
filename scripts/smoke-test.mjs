@@ -382,6 +382,108 @@ if (process.env.NS_SMOKE_WRITE === '1') {
 	}
 }
 
+// --- CRUD through the NetSuite node itself (version 2), not raw requests ----------
+if (process.env.NS_SMOKE_WRITE === '1') {
+	const { NetSuite } = require('../dist/nodes/NetSuite/NetSuite.node.js');
+	const { NodeApiError } = require('n8n-workflow');
+	const NODE = { id: 'smoke', name: 'NetSuite', type: 'netSuite', typeVersion: 2, position: [0, 0], parameters: {} };
+	// Named like axios' error so NodeApiError reads it the way it does inside n8n
+	class AxiosError extends Error {}
+	const runNode = async (params, { continueOnFail = false } = {}) => {
+		const read = (path) => path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), params);
+		const ctx = {
+			getNode: () => NODE,
+			getInputData: () => [{ json: {} }],
+			getCredentials: async () => credentials,
+			continueOnFail: () => continueOnFail,
+			addExecutionHints() {},
+			logger: { info() {}, warn() {}, error() {}, debug() {} },
+			getNodeParameter(name, _i, fallback) {
+				const v = read(name);
+				return v === undefined ? fallback : v;
+			},
+			helpers: {
+				returnJsonArray: (a) => (Array.isArray(a) ? a : [a]).map((json) => ({ json })),
+				constructExecutionMetaData: (data, { itemData }) => data.map((d) => ({ ...d, pairedItem: itemData })),
+				httpRequestWithAuthentication: async (_name, opts) => {
+					try {
+						return await authed(opts);
+					} catch (e) {
+						const ax = new AxiosError(e.message);
+						ax.isAxiosError = true;
+						ax.response = e.response;
+						throw new NodeApiError(NODE, ax);
+					}
+				},
+			},
+		};
+		const out = await new NetSuite().execute.call(ctx);
+		return out[0].map((i) => i.json);
+	};
+	const rec = (operation, extra = {}) => ({ resource: 'record', operation, recordType: 'customer', ...extra });
+	const stamp = Date.now();
+	const name = `n8n smoke node ${stamp}`;
+	let subsidiary = process.env.NS_SMOKE_SUBSIDIARY;
+	if (!subsidiary) {
+		const newest = (await suiteql('SELECT id FROM customer ORDER BY lastmodifieddate DESC', 1)).items?.[0]?.id;
+		if (newest) {
+			subsidiary = (await probe(() => authed({ method: 'GET', url: `${base}/record/v1/customer/${newest}`, qs: { fields: 'subsidiary' } })))?.subsidiary?.id;
+		}
+	}
+	const fields = (extra = {}) =>
+		JSON.stringify({ companyName: name, ...(subsidiary ? { subsidiary: { id: String(subsidiary) } } : {}), ...extra });
+	const made = [];
+	try {
+		const id = await step('N1. Node Create (POST) returns the new internal ID', async () => {
+			const [r] = await runNode(rec('create', { fields: { jsonFields: fields() } }));
+			if (!r?.id || !/^\d+$/.test(String(r.id))) throw new Error(`no numeric id in ${JSON.stringify(r)}`);
+			made.push(String(r.id));
+			return String(r.id);
+		}, { exit: false });
+		await step(`N2. Node Get ${id}`, async () => {
+			const [r] = await runNode(rec('get', { recordId: id }));
+			if (r.companyName !== name) throw new Error(`companyName is ${r.companyName}`);
+			return `companyName "${r.companyName}"`;
+		}, { exit: false });
+		await step('N3. Node Get Many with Filter (q) finds it', async () => {
+			const list = await runNode(rec('getAll', { recordReturnAll: false, recordLimit: 5, listOptions: { q: `companyName START_WITH "${name}"` } }));
+			if (!list.some((r) => String(r.id) === id)) throw new Error(`id ${id} not in ${JSON.stringify(list.map((r) => r.id))}`);
+			return `${list.length} record(s)`;
+		}, { exit: false });
+		await step(`N4. Node Update ${id}, then Get shows the change`, async () => {
+			const [w] = await runNode(rec('update', { recordId: id, fields: { jsonFields: JSON.stringify({ comments: 'updated through the node' }) } }));
+			if (String(w?.id) !== id) throw new Error(`update returned ${JSON.stringify(w)}`);
+			const [r] = await runNode(rec('get', { recordId: id, additionalOptions: { fields: 'comments' } }));
+			if (r.comments !== 'updated through the node') throw new Error(`comments is ${r.comments}`);
+		}, { exit: false });
+		await step('N5. Node Create or Update: creates once, then updates the same record', async () => {
+			const externalIdValue = `n8n-smoke-node-${stamp}`;
+			const [a] = await runNode(rec('upsert', { externalIdValue, fields: { jsonFields: fields({ companyName: `${name} upsert` }) } }));
+			if (a?.id) made.push(String(a.id));
+			const [b] = await runNode(rec('upsert', { externalIdValue, fields: { jsonFields: fields({ companyName: `${name} upsert`, comments: 'second upsert' }) } }));
+			if (!a?.id || String(a.id) !== String(b?.id)) throw new Error(`first ${JSON.stringify(a)}, second ${JSON.stringify(b)}`);
+			if (String(a.id) === id) throw new Error('upsert reused the record made by Create');
+			return `id ${a.id} both times`;
+		}, { exit: false });
+	} catch {
+		process.exitCode = 1;
+	} finally {
+		for (const id of made.splice(0)) {
+			try {
+				await step(`N6. Node Delete ${id}, then Get reports it missing`, async () => {
+					const [d] = await runNode(rec('delete', { recordId: id }));
+					if (d?.success !== true) throw new Error(`delete returned ${JSON.stringify(d)}`);
+					const [gone] = await runNode(rec('get', { recordId: id }), { continueOnFail: true });
+					if (!gone?.error || !/NONEXISTENT_ID/.test(gone.error)) throw new Error(`expected NONEXISTENT_ID, got ${JSON.stringify(gone)}`);
+					return gone.error.slice(0, 90);
+				}, { exit: false });
+			} catch {
+				process.exitCode = 1;
+			}
+		}
+	}
+}
+
 // Opt-in: deliberately exceeds the account's concurrency limit for a moment to
 // record how NetSuite reports it. Other integrations on the account may see a
 // few rejected requests while it runs.
@@ -404,6 +506,22 @@ if (process.env.NS_SMOKE_BURST === '1') {
 		const summary = Object.entries(kinds).map(([k, n]) => `${n}x ${k}`).join('; ');
 		if (notRetried.length) throw new Error(`rejections the node would not retry: ${summary}`);
 		return `${parallel - failures.length} accepted, ${failures.length} rejected: ${summary}`;
+	});
+}
+
+if (process.env.NS_SMOKE_BURST === '1') {
+	const parallel = Number(process.env.NS_SMOKE_BURST_SIZE || 25);
+	// The account may still be cooling down from B1 (Retry-After: 60)
+	await new Promise((r) => setTimeout(r, 65000));
+	await step(`B2. The same ${parallel} calls with Max Concurrent Requests 3: none rejected`, async () => {
+		const limit = u.concurrencyLimitFor({ ...credentials, maxConcurrentRequests: 3 });
+		const started = Date.now();
+		const results = await Promise.allSettled(
+			Array.from({ length: parallel }, () => u.withAccountSlot(limit, () => suiteql(`SELECT id FROM ${recordType} ORDER BY id`, 1000))),
+		);
+		const failures = results.filter((r) => r.status === 'rejected').map((r) => describeFailure(r.reason));
+		if (failures.length) throw new Error(`${failures.length} rejected: ${[...new Set(failures)].join('; ')}`);
+		return `${parallel} accepted in ${Math.round((Date.now() - started) / 1000)}s`;
 	});
 }
 
