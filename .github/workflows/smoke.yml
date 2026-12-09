@@ -1,0 +1,49 @@
+# Live smoke test against the NetSuite sandbox. Manual + nightly; never on PRs,
+# so forks and untrusted branches can't reach the sandbox secrets.
+#
+# Repository secrets (Settings > Secrets and variables > Actions):
+#   NS_ACCOUNT_ID, NS_CONSUMER_KEY, NS_CERT_ID, NS_PRIVATE_KEY (full PEM text)
+name: Sandbox smoke test
+
+on:
+  workflow_dispatch:
+    inputs:
+      recordType:
+        description: 'Record type to exercise'
+        default: 'customer'
+  schedule:
+    - cron: '17 3 * * *'
+
+concurrency:
+  group: netsuite-sandbox-smoke
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    environment: netsuite-sandbox
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+
+      - name: Run smoke test
+        env:
+          NS_ACCOUNT_ID: ${{ secrets.NS_ACCOUNT_ID }}
+          NS_CONSUMER_KEY: ${{ secrets.NS_CONSUMER_KEY }}
+          NS_CERT_ID: ${{ secrets.NS_CERT_ID }}
+          NS_PRIVATE_KEY: ${{ secrets.NS_PRIVATE_KEY }}
+        run: |
+          if [ -z "$NS_ACCOUNT_ID" ] || [ -z "$NS_PRIVATE_KEY" ]; then
+            echo "::error::NetSuite sandbox secrets are not set"; exit 1
+          fi
+          key="$RUNNER_TEMP/ns.pem"
+          umask 077; printf '%s\n' "$NS_PRIVATE_KEY" > "$key"
+          NS_PRIVATE_KEY_FILE="$key" node scripts/smoke-test.mjs "${{ inputs.recordType || 'customer' }}"
+          rm -f "$key"

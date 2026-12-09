@@ -48,7 +48,10 @@
 		"lint:fix": "n8n-node lint --fix",
 		"release": "n8n-node release",
 		"prepublishOnly": "n8n-node prerelease",
-		"test": "node --test test/*.test.js"
+		"test": "node --test test/*.test.js",
+		"pretest": "n8n-node build",
+		"test:only": "node --test test/*.test.js",
+		"smoke": "n8n-node build && node --env-file-if-exists=.env scripts/smoke-test.mjs"
 	},
 	"files": [
 		"dist"

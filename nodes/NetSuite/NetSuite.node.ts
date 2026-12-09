@@ -246,7 +246,7 @@ export class NetSuite implements INodeType {
 				name: 'externalIdField',
 				type: 'string',
 				default: 'externalid',
-				description: 'The field name used to match records for upsert (e.g., "externalid" or a custom field)',
+				description: 'Must be "externalid": NetSuite REST upsert matches records by External ID only (PUT /record/v1/{type}/eid:{value})',
 				displayOptions: {
 					show: {
 						resource: ['record'],
@@ -665,6 +665,14 @@ export class NetSuite implements INodeType {
 						if (!externalIdValue) {
 							throw new NodeOperationError(this.getNode(), 'External ID Value is required for upsert', { itemIndex: i });
 						}
+						// NetSuite REST upsert only matches on the external ID: PUT /record/v1/{type}/eid:{value}
+						if (externalIdField && externalIdField.trim().toLowerCase() !== 'externalid') {
+							throw new NodeOperationError(
+								this.getNode(),
+								`Upsert matches on the External ID only (NetSuite REST: eid:VALUE). "${externalIdField}" is not supported; use "externalid".`,
+								{ itemIndex: i },
+							);
+						}
 						const jsonFields = this.getNodeParameter('fields.jsonFields', i, '{}') as string;
 						let body: IDataObject;
 						try {
@@ -681,7 +689,7 @@ export class NetSuite implements INodeType {
 							'netSuiteInvoqApi',
 							{
 								method: 'PUT',
-								url: `${suiteTalkBase}/record/v1/${recordType}/${externalIdField}=${externalIdValue}`,
+								url: `${suiteTalkBase}/record/v1/${recordType}/eid:${encodeURIComponent(externalIdValue)}`,
 								body,
 								headers: { 'Content-Type': 'application/json' },
 							} as IHttpRequestOptions,
@@ -734,7 +742,7 @@ export class NetSuite implements INodeType {
 						const pageItems = (response.items as IDataObject[]) || [];
 						allItems.push(...pageItems);
 
-						if (!returnAll || !response.hasMore) {
+						if (!returnAll || !response.hasMore || pageItems.length === 0) {
 							hasMore = false;
 						} else {
 							offset += pageItems.length;
