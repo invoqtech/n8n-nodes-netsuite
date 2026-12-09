@@ -1,7 +1,8 @@
 // Live smoke test against a NetSuite sandbox, without n8n.
 // Exercises the built credential (JWT PS256 token exchange), a Record GET,
 // the polling trigger's queries (including the v2 transaction mapping and
-// deleted-record table), and with NS_SMOKE_WRITE=1 a write round trip.
+// deleted-record table, paging, the collection filter), and with
+// NS_SMOKE_WRITE=1 a write round trip. NS_SMOKE_BURST=1 adds a concurrency probe.
 //
 //   npm run build
 //   NS_ACCOUNT_ID=1234567_SB1 NS_CONSUMER_KEY=... NS_CERT_ID=... \
@@ -158,6 +159,85 @@ await step('8. Deleted-record table and columns', async () => {
 	return `newest ${recordType} deletion ${r.items?.[0]?.[u.WM_COLUMN] || 'none'}; columns: ${columns.join(', ') || '(no rows)'}`;
 });
 
+// What NetSuite answered for a probe, in one line (status, error code, Retry-After)
+const describeFailure = (e) => {
+	const codes = u.netSuiteErrorCodes(u.extractErrorBody(e));
+	const retryAfter = u.getHeader(u.extractResponseHeaders(e), 'retry-after');
+	return `HTTP ${u.extractStatusCode(e) ?? '?'}${codes.length ? ` ${codes.join(',')}` : ''}${retryAfter ? ` Retry-After=${retryAfter}` : ''}`;
+};
+const probe = async (fn) => {
+	try {
+		return await fn();
+	} catch (e) {
+		return `rejected (${describeFailure(e)})`;
+	}
+};
+
+await step('9. Paging: SuiteQL and a record collection, limit 1000 + offset', async () => {
+	const max = u.NETSUITE_MAX_PAGE_SIZE;
+	// SuiteQL: the first table with more than two pages of rows
+	let q;
+	let p1;
+	for (const table of [recordType, u.TRANSACTION_TABLE, 'item', 'entity']) {
+		q = `SELECT id FROM ${table} ORDER BY id`;
+		p1 = await probe(() => suiteql(q, max, 0));
+		if (typeof p1 !== 'string' && (p1.items || []).length === max) break;
+		p1 = undefined;
+	}
+	if (!p1) return 'no table with 1000+ rows: paging not checked';
+	if (p1.hasMore !== true) throw new Error(`full first page but hasMore is ${p1.hasMore}`);
+	const p2 = await suiteql(q, max, max);
+	const firstIds = new Set(p1.items.map((i) => String(i.id)));
+	if ((p2.items || []).some((i) => firstIds.has(String(i.id)))) throw new Error('SuiteQL page 2 repeats rows of page 1');
+	// Informational: what NetSuite does outside the assumptions the node relies on
+	const over = await probe(async () => `accepted, ${(await suiteql(q, max + 1, 0)).items.length} rows`);
+	const unaligned = await probe(async () => `accepted, ${(await suiteql(q, max, 500)).items.length} rows`);
+
+	// Record collection: the first type with more than one page of records
+	let collection = 'no record type with 1000+ records: collection paging not checked';
+	for (const type of [recordType, 'invoice', 'salesOrder', 'journalEntry', 'vendorBill', 'customerPayment']) {
+		const url = `${base}/record/v1/${type}`;
+		const c1 = await probe(() => authed({ method: 'GET', url, qs: { limit: max, offset: 0 } }));
+		if (typeof c1 === 'string' || (c1.items || []).length < max) continue;
+		if (c1.hasMore !== true) throw new Error(`${type}: full first page but hasMore is ${c1.hasMore}`);
+		const c2 = await authed({ method: 'GET', url, qs: { limit: max, offset: max } });
+		const seen = new Set(c1.items.map((i) => String(i.id)));
+		if ((c2.items || []).some((i) => seen.has(String(i.id)))) throw new Error(`${type}: page 2 repeats records of page 1`);
+		const overC = await probe(async () => `accepted, ${((await authed({ method: 'GET', url, qs: { limit: max + 1 } })).items || []).length} records`);
+		collection = `${type} collection page 2: ${(c2.items || []).length} records, hasMore ${c2.hasMore}, totalResults ${c1.totalResults ?? 'n/a'}; limit ${max + 1}: ${overC}`;
+		break;
+	}
+	return `${q}: page 2 has ${p2.items.length} rows, hasMore ${p2.hasMore}; limit ${max + 1}: ${over}; offset 500 with limit ${max}: ${unaligned}. ${collection}`;
+});
+
+await step('10. Record collection filter q (email START_WITH "a")', async () => {
+	const r = await authed({ method: 'GET', url: `${base}/record/v1/customer`, qs: { q: 'email START_WITH "a"', limit: 5 } });
+	const ids = (r.items || []).map((i) => i.id);
+	if (!ids.length) return 'no customer matches: filter not checked';
+	const emails = [];
+	for (const id of ids) {
+		const rec = await authed({ method: 'GET', url: `${base}/record/v1/customer/${id}`, qs: { fields: 'email' } });
+		emails.push(String(rec.email || ''));
+	}
+	const bad = emails.filter((e) => !e.toLowerCase().startsWith('a'));
+	if (bad.length) throw new Error(`filter returned ${bad.length} record(s) whose email does not start with "a"`);
+	const cased = emails.some((e) => e.startsWith('A')) ? 'matches upper and lower case' : 'only lower-case matches seen';
+	return `${ids.length} record(s), all match; ${cased}`;
+});
+
+await step('11. "Record Updated": never-edited records have modified = created', async () => {
+	const count = async (table, created) => {
+		const r = await suiteql(
+			`SELECT COUNT(*) AS total, SUM(CASE WHEN lastmodifieddate = ${created} THEN 1 ELSE 0 END) AS same, ` +
+				`SUM(CASE WHEN lastmodifieddate < ${created} THEN 1 ELSE 0 END) AS earlier FROM ${table}`,
+			1,
+		);
+		const i = r.items?.[0] || {};
+		return `${table}: ${i.same ?? 0} of ${i.total ?? 0} rows have modified = created, ${i.earlier ?? 0} have modified < created`;
+	};
+	return `${await count('customer', u.DEFAULT_CREATED_FIELD)}; ${await count(u.TRANSACTION_TABLE, u.TRANSACTION_CREATED_FIELD)}`;
+});
+
 if (process.env.NS_SMOKE_WRITE === '1') {
 	const externalId = `n8n-smoke-${Date.now()}`;
 	const recordBase = `${base}/record/v1/customer`;
@@ -189,6 +269,23 @@ if (process.env.NS_SMOKE_WRITE === '1') {
 	const id = String(created.id);
 	try {
 		await step(
+			`W1b. Created and modified timestamps of the new customer`,
+			async () => {
+				const f = `'${u.NS_TS_FORMAT}'`;
+				const r = await suiteql(
+					`SELECT TO_CHAR(datecreated, ${f}) AS c, TO_CHAR(lastmodifieddate, ${f}) AS m, ` +
+						`CASE WHEN lastmodifieddate > datecreated THEN 'T' ELSE 'F' END AS later FROM customer WHERE id = ${Number(id)}`,
+					1,
+				);
+				const i = r.items?.[0];
+				if (!i) throw new Error('new customer not visible to SuiteQL yet');
+				// later = T means the v2 "Record Updated" trigger would also fire for brand-new records
+				if (i.later === 'T') throw new Error(`created ${i.c}, modified ${i.m}: modified is later than created`);
+				return `created ${i.c}, modified ${i.m}: not later, so a new record does not count as updated`;
+			},
+			{ exit: false },
+		);
+		await step(
 			`W2. Read customer ${id}`,
 			async () => {
 				const r = await authed({ method: 'GET', url: `${recordBase}/${u.encodeRecordRef(id)}` });
@@ -219,7 +316,55 @@ if (process.env.NS_SMOKE_WRITE === '1') {
 		await step(`W5. Delete customer ${id}`, async () => {
 			await authed({ method: 'DELETE', url: `${recordBase}/${u.encodeRecordRef(id)}` });
 		});
+		try {
+			await step(
+				`W6. Deleted-record row for customer ${id} matches the trigger's type filter`,
+				async () => {
+					const c = u.DELETED_RECORD_COLUMNS;
+					const find = (where) => suiteql(`SELECT * FROM ${u.DELETED_RECORD_TABLE} t WHERE t.${c.recordId} = ${Number(id)}${where}`, 5);
+					let all = { items: [] };
+					for (let i = 0; i < 6 && !all.items?.length; i++) {
+						if (i) await new Promise((r) => setTimeout(r, 5000));
+						all = await find('');
+					}
+					const row = all.items?.[0];
+					if (!row) throw new Error('no deletedrecord row after 25s');
+					const shown = `${c.recordType}=${row[c.recordType]}, ${c.type}=${row[c.type]}, ${c.name}=${row[c.name]}`;
+					const matched = await find(` AND ${u.buildDeletedTypeFilter('customer')}`);
+					if (!matched.items?.length) throw new Error(`buildDeletedTypeFilter('customer') does not match the row (${shown})`);
+					return shown;
+				},
+				{ exit: false },
+			);
+		} catch {
+			process.exitCode = 1;
+		}
 	}
+}
+
+// Opt-in: deliberately exceeds the account's concurrency limit for a moment to
+// record how NetSuite reports it. Other integrations on the account may see a
+// few rejected requests while it runs.
+if (process.env.NS_SMOKE_BURST === '1') {
+	const parallel = Number(process.env.NS_SMOKE_BURST_SIZE || 25);
+	await step(`B1. ${parallel} parallel SuiteQL calls: how NetSuite reports the concurrency limit`, async () => {
+		const results = await Promise.allSettled(
+			Array.from({ length: parallel }, () => suiteql(`SELECT id FROM ${recordType} ORDER BY id`, 1000)),
+		);
+		const failures = results.filter((r) => r.status === 'rejected').map((r) => r.reason);
+		if (!failures.length) return `all ${parallel} accepted: limit not reached, raise NS_SMOKE_BURST_SIZE`;
+		const kinds = {};
+		const notRetried = [];
+		for (const e of failures) {
+			const d = u.getRetryDecision(e, { idempotent: false, attempt: 0 });
+			const key = `${describeFailure(e)} -> ${d.retry ? `retry (${d.reason})` : 'NOT retried'}`;
+			kinds[key] = (kinds[key] || 0) + 1;
+			if (!d.retry) notRetried.push(key);
+		}
+		const summary = Object.entries(kinds).map(([k, n]) => `${n}x ${k}`).join('; ');
+		if (notRetried.length) throw new Error(`rejections the node would not retry: ${summary}`);
+		return `${parallel - failures.length} accepted, ${failures.length} rejected: ${summary}`;
+	});
 }
 
 if (process.exitCode) {
