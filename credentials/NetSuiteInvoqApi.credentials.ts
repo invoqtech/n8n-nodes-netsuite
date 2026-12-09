@@ -28,6 +28,7 @@ function base64urlEncodeBuffer(buf: Buffer): string {
 }
 
 import { normalizeAccountId } from '../nodes/NetSuite/utils';
+import { preAuthenticateWithRotation } from '../nodes/NetSuite/certificates';
 
 
 /**
@@ -69,6 +70,16 @@ function normalizePem(raw: string): string {
 	}
 
 	return `-----BEGIN ${pemType}-----\n${lines.join('\n')}\n-----END ${pemType}-----`;
+}
+
+/**
+ * Describe a private key for error messages without echoing any key material:
+ * only whether a PEM header was present and which key type it declares.
+ */
+export function describePrivateKey(raw: string): string {
+	const header = /-----BEGIN ([A-Z ]+)-----/.exec(String(raw ?? ''));
+	if (!header) return 'No PEM header was found in the key.';
+	return `PEM header found, key type "${header[1]}".`;
 }
 
 /**
@@ -128,10 +139,9 @@ async function exchangeForAccessToken(
 		});
 		jwt = `${signingInput}.${base64urlEncodeBuffer(signature)}`;
 	} catch (signError) {
-		const keyPreview = privateKey.substring(0, 40);
 		throw new Error(
-			`JWT signing failed (PS256). Check that Certificate Private Key is valid PEM format. ` +
-				`Key starts with: "${keyPreview}...". ` +
+			`JWT signing failed (PS256). ${describePrivateKey(rawPrivateKey)} ` +
+				`Check that Certificate Private Key holds the full RSA private key in PEM format. ` +
 				`Detail: ${(signError as Error).message}`,
 		);
 	}
@@ -193,8 +203,8 @@ export class NetSuiteInvoqApi implements ICredentialType {
 	name = 'netSuiteInvoqApi';
 	displayName = 'NetSuite Client Credentials (Certificate) API';
 
-	icon: Icon = { light: 'file:../nodes/NetSuite/netsuite.svg', dark: 'file:../nodes/NetSuite/netsuite.dark.svg' };
-	documentationUrl = 'https://github.com/invoqtech/n8n-nodes-netsuite#netsuite-setup---prerequisites';
+	icon: Icon = { light: 'file:../nodes/NetSuite/netsuite.svg', dark: 'file:../nodes/NetSuite/netsuite.svg' };
+	documentationUrl = 'https://github.com/invoqtech/n8n-nodes-netsuite#netsuite-setup';
 
 	properties: INodeProperties[] = [
 		{
@@ -245,6 +255,68 @@ export class NetSuiteInvoqApi implements ICredentialType {
 			typeOptions: { expirable: true, password: true },
 			default: '',
 		},
+		{
+			displayName: 'Automatic Certificate Rotation (Experimental)',
+			name: 'rotationEnabled',
+			type: 'boolean',
+			default: false,
+			description:
+				'Whether n8n should replace the certificate before it expires: it generates a new key pair, uploads the certificate to NetSuite, switches to it once a token is issued with it, and revokes the old one on the next token refresh. Do not enable when this credential\'s values come from external secrets or the certificate is shared with another n8n instance. See the README.',
+		},
+		{
+			displayName: 'Rotate Before Expiry (Days)',
+			name: 'rotateBeforeDays',
+			type: 'number',
+			default: 30,
+			typeOptions: { minValue: 1, maxValue: 365 },
+			displayOptions: { show: { rotationEnabled: [true] } },
+		},
+		{
+			displayName: 'Role ID',
+			name: 'roleId',
+			type: 'string',
+			default: '',
+			placeholder: '1033',
+			description:
+				'Internal ID of the role in the current certificate mapping. The new certificate is uploaded with the same role and entity.',
+			displayOptions: { show: { rotationEnabled: [true] } },
+		},
+		{
+			displayName: 'Entity ID',
+			name: 'entityId',
+			type: 'string',
+			default: '',
+			placeholder: '-5',
+			description: 'Internal ID of the user (entity) in the current certificate mapping',
+			displayOptions: { show: { rotationEnabled: [true] } },
+		},
+		// Rotation state, written back by preAuthentication. Not shown in the UI.
+		{
+			displayName: 'Certificate Expires At',
+			name: 'certificateExpiresAt',
+			type: 'hidden',
+			// Not secret; the linter treats any "certificate" field as sensitive.
+			typeOptions: { password: true },
+			default: '',
+		},
+		{
+			displayName: 'Previous Certificate ID',
+			name: 'previousCertificateId',
+			type: 'hidden',
+			default: '',
+		},
+		{
+			displayName: 'Rotated Key Fingerprint',
+			name: 'rotatedKeyFingerprint',
+			type: 'hidden',
+			default: '',
+		},
+		{
+			displayName: 'Rotation Status',
+			name: 'rotationStatus',
+			type: 'hidden',
+			default: '',
+		},
 	];
 
 	// -----------------------------------------------------------------------
@@ -255,8 +327,36 @@ export class NetSuiteInvoqApi implements ICredentialType {
 		this: IHttpRequestHelper,
 		credentials: ICredentialDataDecryptedObject,
 	): Promise<IDataObject> {
-		const accessToken = await exchangeForAccessToken(this, credentials);
-		return { accessToken };
+		if (!credentials.rotationEnabled) {
+			const accessToken = await exchangeForAccessToken(this, credentials);
+			return { accessToken };
+		}
+		// Experimental certificate rotation: see nodes/NetSuite/certificates.ts.
+		// n8n persists every field returned here (except fields whose stored value
+		// is an expression), which is what lets the new key replace the old one.
+		return await preAuthenticateWithRotation(
+			{
+				accountId: credentials.accountId as string,
+				consumerKey: credentials.consumerKey as string,
+				certificateId: credentials.certificateId as string,
+				privateKey: normalizePem(String(credentials.privateKey ?? '')),
+				rotationEnabled: true,
+				rotateBeforeDays: credentials.rotateBeforeDays as number,
+				roleId: credentials.roleId as string,
+				entityId: credentials.entityId as string,
+				certificateExpiresAt: credentials.certificateExpiresAt as string,
+				previousCertificateId: credentials.previousCertificateId as string,
+				rotatedKeyFingerprint: credentials.rotatedKeyFingerprint as string,
+			},
+			{
+				mintToken: async (key) => await exchangeForAccessToken(this, { ...credentials, ...key }),
+				request: async (options, token) =>
+					await this.helpers.httpRequest({
+						...options,
+						headers: { ...(options.headers ?? {}), Authorization: `Bearer ${token}` },
+					}),
+			},
+		);
 	}
 
 	// -----------------------------------------------------------------------
@@ -286,7 +386,7 @@ export class NetSuiteInvoqApi implements ICredentialType {
 	test: ICredentialTestRequest = {
 		request: {
 			baseURL:
-				'=https://{{$credentials.accountId.toLowerCase().split("_").join("-")}}.suitetalk.api.netsuite.com',
+				'=https://{{$credentials.accountId.trim().toLowerCase().split("_").join("-")}}.suitetalk.api.netsuite.com',
 			// select= limits the catalog to one record type: a fast check of
 			// authentication and REST Web Services access, not the full catalog.
 			url: '/services/rest/record/v1/metadata-catalog',

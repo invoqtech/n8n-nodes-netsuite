@@ -5,6 +5,7 @@ const {
 	applyWatermark,
 	buildBaselineQuery,
 	buildTriggerQuery,
+	resolveTriggerSource,
 	shiftTimestamp,
 	WM_COLUMN,
 	WM_ID_COLUMN,
@@ -25,7 +26,7 @@ test('baseline query asks NetSuite for its own newest timestamp', () => {
 	);
 });
 
-test('trigger query compares in NetSuite format and orders for stable paging', () => {
+test('v1 trigger query compares in NetSuite format and orders for stable paging', () => {
 	const q = buildTriggerQuery({
 		recordType: 'customer',
 		event: 'updated',
@@ -89,4 +90,81 @@ test('an empty poll keeps the state unchanged', () => {
 	const { items, next } = applyWatermark([], state);
 	assert.equal(items.length, 0);
 	assert.deepEqual(next, state);
+});
+
+const base = {
+	recordType: 'customer',
+	fields: '*',
+	dateCreatedField: 'datecreated',
+	dateModifiedField: 'lastmodifieddate',
+	additionalFilters: '',
+	watermark: '2026-10-17 09:00:00',
+};
+
+test('v2 updated event: modified since the watermark and after creation, whenever created', () => {
+	const q = buildTriggerQuery({ ...base, event: 'updated', typeVersion: 2 });
+	assert.match(
+		q,
+		/WHERE t\.lastmodifieddate >= TO_DATE\('2026-10-17 09:00:00', 'YYYY-MM-DD HH24:MI:SS'\) AND t\.lastmodifieddate > t\.datecreated ORDER BY/,
+	);
+	assert.doesNotMatch(q, /datecreated </, 'no longer excludes records created after the watermark');
+});
+
+test('v2 created / createdOrUpdated queries are unchanged from v1', () => {
+	for (const event of ['created', 'createdOrUpdated']) {
+		assert.equal(
+			buildTriggerQuery({ ...base, event, typeVersion: 2 }),
+			buildTriggerQuery({ ...base, event }),
+		);
+	}
+});
+
+test('v2 maps REST transaction names to the transaction table and type code', () => {
+	const src = resolveTriggerSource('salesOrder', {}, 2);
+	assert.deepEqual(src, {
+		table: 'transaction',
+		typeCode: 'SalesOrd',
+		createdField: 'createddate',
+		modifiedField: 'lastmodifieddate',
+	});
+	assert.equal(resolveTriggerSource('vendorbill', {}, 2).typeCode, 'VendBill', 'case-insensitive');
+	assert.equal(resolveTriggerSource('itemReceipt', {}, 2).typeCode, 'ItemRcpt');
+	assert.equal(resolveTriggerSource('customer', {}, 2).table, 'customer');
+	assert.equal(resolveTriggerSource('salesOrder', {}, 1).table, 'salesOrder', 'v1 unchanged');
+	const override = resolveTriggerSource('invoice', { createdField: 'trandate', modifiedField: ' custbody_mod ' }, 2);
+	assert.equal(override.createdField, 'trandate', 'user overrides win');
+	assert.equal(override.modifiedField, 'custbody_mod');
+	assert.equal(override.typeCode, 'CustInvc');
+
+	const q = buildTriggerQuery({
+		...base,
+		recordType: src.table,
+		typeCode: src.typeCode,
+		event: 'created',
+		dateCreatedField: src.createdField,
+		typeVersion: 2,
+	});
+	assert.equal(
+		q,
+		"SELECT t.*, t.id AS ns_trigger_id, TO_CHAR(t.createddate, 'YYYY-MM-DD HH24:MI:SS') AS ns_trigger_wm " +
+			"FROM transaction t WHERE t.createddate >= TO_DATE('2026-10-17 09:00:00', 'YYYY-MM-DD HH24:MI:SS') " +
+			"AND t.type = 'SalesOrd' ORDER BY t.createddate, t.id",
+	);
+	assert.equal(
+		buildBaselineQuery('transaction', 'lastmodifieddate', 'CustInvc'),
+		"SELECT TO_CHAR(MAX(t.lastmodifieddate), 'YYYY-MM-DD HH24:MI:SS') AS ns_trigger_wm FROM transaction t WHERE t.type = 'CustInvc'",
+	);
+});
+
+test('every required transaction mapping is present', () => {
+	const expected = {
+		salesOrder: 'SalesOrd', invoice: 'CustInvc', vendorBill: 'VendBill', purchaseOrder: 'PurchOrd',
+		creditMemo: 'CustCred', customerPayment: 'CustPymt', estimate: 'Estimate', journalEntry: 'Journal',
+		itemFulfillment: 'ItemShip', returnAuthorization: 'RtnAuth', transferOrder: 'TrnfrOrd',
+		expenseReport: 'ExpRept', deposit: 'Deposit', cashSale: 'CashSale', vendorPayment: 'VendPymt',
+		itemReceipt: 'ItemRcpt',
+	};
+	for (const [name, code] of Object.entries(expected)) {
+		assert.equal(resolveTriggerSource(name, {}, 2).typeCode, code, name);
+	}
 });

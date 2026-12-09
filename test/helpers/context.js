@@ -21,24 +21,26 @@ function httpQueue(responses) {
 	return { fn, calls, remaining: () => queue.length };
 }
 
-const base = (http, { accountId, continueOnFail }) => ({
-	getNode: () => NODE,
+const base = (http, { accountId, continueOnFail, typeVersion = 2 }) => ({
+	getNode: () => ({ ...NODE, typeVersion }),
+	addExecutionHints() {},
 	getCredentials: async () => ({ accountId }),
 	continueOnFail: () => Boolean(continueOnFail),
 	logger: { info() {}, warn() {}, error() {}, debug() {} },
 	helpers: {
 		httpRequestWithAuthentication: http.fn,
 		returnJsonArray: (arr) => (Array.isArray(arr) ? arr : [arr]).map((json) => ({ json })),
+		constructExecutionMetaData: (data, { itemData }) => data.map((d) => ({ ...d, pairedItem: itemData })),
 	},
 });
 
 /** Context for NetSuite.execute(): params is one object, or an array with one object per item */
-function executeContext({ params, responses = [], accountId = '1234567_SB1', continueOnFail = false, items }) {
+function executeContext({ params, responses = [], accountId = '1234567_SB1', continueOnFail = false, items, typeVersion }) {
 	const http = httpQueue(responses);
 	const perItem = Array.isArray(params) ? params : null;
 	const inputItems = items || (perItem ? perItem.map(() => ({ json: {} })) : [{ json: {} }]);
 	const ctx = {
-		...base(http, { accountId, continueOnFail }),
+		...base(http, { accountId, continueOnFail, typeVersion }),
 		getInputData: () => inputItems,
 		getNodeParameter(name, i, fallback) {
 			const p = perItem ? perItem[i] : params;
@@ -54,10 +56,10 @@ function executeContext({ params, responses = [], accountId = '1234567_SB1', con
 }
 
 /** Context for NetSuiteTrigger.poll() */
-function pollContext({ params, responses = [], staticData = {}, mode = 'trigger', accountId = '1234567_SB1' }) {
+function pollContext({ params, responses = [], staticData = {}, mode = 'trigger', accountId = '1234567_SB1', typeVersion = 1 }) {
 	const http = httpQueue(responses);
 	const ctx = {
-		...base(http, { accountId }),
+		...base(http, { accountId, typeVersion }),
 		getMode: () => mode,
 		getWorkflowStaticData: () => staticData,
 		getNodeParameter(name, fallback) {
@@ -76,11 +78,11 @@ function pollContext({ params, responses = [], staticData = {}, mode = 'trigger'
  * The error n8n hands a node when httpRequestWithAuthentication gets a non-2xx:
  * an AxiosError wrapped in NodeApiError, exactly as n8n-core does it.
  */
-function netsuiteHttpError(status, body) {
+function netsuiteHttpError(status, body, headers = {}) {
 	class AxiosError extends Error {}
 	const axiosErr = new AxiosError(`Request failed with status code ${status}`);
 	axiosErr.isAxiosError = true;
-	axiosErr.response = { status, data: body, headers: {} };
+	axiosErr.response = { status, data: body, headers };
 	return new NodeApiError(NODE, axiosErr);
 }
 

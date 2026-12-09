@@ -1,11 +1,14 @@
 import type {
 	IDataObject,
+	IExecuteFunctions,
 	IHttpRequestOptions,
 	ILoadOptionsFunctions,
 	INodeListSearchResult,
 	INodeProperties,
 	INodePropertyOptions,
+	IPollFunctions,
 } from 'n8n-workflow';
+import { sleep } from 'n8n-workflow';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -19,7 +22,10 @@ export const MAX_PAGES = 500;
 // ---------------------------------------------------------------------------
 
 export function normalizeAccountId(accountId: string): string {
-	return accountId.toLowerCase().replace(/_/g, '-');
+	return String(accountId ?? '')
+		.trim()
+		.toLowerCase()
+		.replace(/_/g, '-');
 }
 
 export function buildSuiteTalkBaseUrl(accountId: string): string {
@@ -61,8 +67,93 @@ export function shiftTimestamp(ts: string, hours: number): string {
 	return new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
 }
 
-export function buildBaselineQuery(recordType: string, watermarkField: string): string {
-	return `SELECT TO_CHAR(MAX(${watermarkField}), '${NS_TS_FORMAT}') AS ${WM_COLUMN} FROM ${recordType}`;
+/**
+ * Common REST transaction record names mapped to the SuiteQL `transaction`
+ * table. SuiteQL has no per-type transaction tables: every transaction lives in
+ * `transaction` with a `type` code, and its creation column is `createddate`.
+ * The type codes are UNVERIFIED against a live account; see VERIFY_IN_SANDBOX.md.
+ */
+export const TRANSACTION_TYPE_CODES: Record<string, string> = {
+	cashSale: 'CashSale',
+	creditMemo: 'CustCred',
+	customerPayment: 'CustPymt',
+	deposit: 'Deposit',
+	estimate: 'Estimate',
+	expenseReport: 'ExpRept',
+	invoice: 'CustInvc',
+	itemFulfillment: 'ItemShip',
+	itemReceipt: 'ItemRcpt',
+	journalEntry: 'Journal',
+	purchaseOrder: 'PurchOrd',
+	returnAuthorization: 'RtnAuth',
+	salesOrder: 'SalesOrd',
+	transferOrder: 'TrnfrOrd',
+	vendorBill: 'VendBill',
+	vendorPayment: 'VendPymt',
+};
+
+export const TRANSACTION_TABLE = 'transaction';
+export const TRANSACTION_CREATED_FIELD = 'createddate';
+export const DEFAULT_CREATED_FIELD = 'datecreated';
+export const DEFAULT_MODIFIED_FIELD = 'lastmodifieddate';
+
+export interface TriggerSource {
+	table: string;
+	typeCode?: string;
+	createdField: string;
+	modifiedField: string;
+}
+
+/**
+ * Work out which SuiteQL table and columns to poll for a record type.
+ * Version 1 always polls a table named after the record type. Version 2 maps
+ * common transaction record names to the `transaction` table. Date fields the
+ * user sets explicitly always win.
+ */
+export function resolveTriggerSource(
+	recordType: string,
+	overrides: { createdField?: string; modifiedField?: string },
+	typeVersion: number,
+): TriggerSource {
+	const created = (overrides.createdField || '').trim();
+	const modified = (overrides.modifiedField || '').trim();
+	const typeCode = typeVersion >= 2 ? lookupTransactionTypeCode(recordType) : undefined;
+	if (typeCode) {
+		return {
+			table: TRANSACTION_TABLE,
+			typeCode,
+			createdField: created || TRANSACTION_CREATED_FIELD,
+			modifiedField: modified || DEFAULT_MODIFIED_FIELD,
+		};
+	}
+	return {
+		table: recordType,
+		createdField: created || DEFAULT_CREATED_FIELD,
+		modifiedField: modified || DEFAULT_MODIFIED_FIELD,
+	};
+}
+
+export function lookupTransactionTypeCode(recordType: string): string | undefined {
+	if (Object.prototype.hasOwnProperty.call(TRANSACTION_TYPE_CODES, recordType)) {
+		return TRANSACTION_TYPE_CODES[recordType];
+	}
+	const lower = recordType.toLowerCase();
+	const key = Object.keys(TRANSACTION_TYPE_CODES).find((k) => k.toLowerCase() === lower);
+	return key ? TRANSACTION_TYPE_CODES[key] : undefined;
+}
+
+function typeCodeFilter(typeCode: string | undefined, alias: string): string {
+	return typeCode ? `${alias}type = '${typeCode.replace(/'/g, "''")}'` : '';
+}
+
+export function buildBaselineQuery(recordType: string, watermarkField: string, typeCode?: string): string {
+	if (!typeCode) {
+		return `SELECT TO_CHAR(MAX(${watermarkField}), '${NS_TS_FORMAT}') AS ${WM_COLUMN} FROM ${recordType}`;
+	}
+	return (
+		`SELECT TO_CHAR(MAX(t.${watermarkField}), '${NS_TS_FORMAT}') AS ${WM_COLUMN} ` +
+		`FROM ${recordType} t WHERE ${typeCodeFilter(typeCode, 't.')}`
+	);
 }
 
 export function buildTriggerQuery(opts: {
@@ -73,13 +164,27 @@ export function buildTriggerQuery(opts: {
 	dateModifiedField: string;
 	additionalFilters: string;
 	watermark: string;
+	/** SuiteQL transaction type code, when polling the transaction table */
+	typeCode?: string;
+	/** Node version; 2+ uses the corrected "updated" definition */
+	typeVersion?: number;
 }): string {
 	const wmField = opts.event === 'created' ? opts.dateCreatedField : opts.dateModifiedField;
 	const since = `TO_DATE('${opts.watermark}', '${NS_TS_FORMAT}')`;
 	const selected = opts.fields.trim() === '*' || !opts.fields.trim() ? 't.*' : opts.fields;
 	let where = `t.${wmField} >= ${since}`;
+	if (opts.typeCode) {
+		where += ` AND ${typeCodeFilter(opts.typeCode, 't.')}`;
+	}
 	if (opts.event === 'updated') {
-		where += ` AND t.${opts.dateCreatedField} < ${since}`;
+		if ((opts.typeVersion ?? 1) >= 2) {
+			// Modified after it was created, however old the creation is. The v1
+			// form (created before the watermark) dropped records created after
+			// the watermark and edited before the next poll.
+			where += ` AND t.${opts.dateModifiedField} > t.${opts.dateCreatedField}`;
+		} else {
+			where += ` AND t.${opts.dateCreatedField} < ${since}`;
+		}
 	}
 	if (opts.additionalFilters.trim()) {
 		where += ` ${opts.additionalFilters.trim()}`;
@@ -87,6 +192,57 @@ export function buildTriggerQuery(opts: {
 	return (
 		`SELECT ${selected}, t.id AS ${WM_ID_COLUMN}, TO_CHAR(t.${wmField}, '${NS_TS_FORMAT}') AS ${WM_COLUMN} ` +
 		`FROM ${opts.recordType} t WHERE ${where} ORDER BY t.${wmField}, t.id`
+	);
+}
+
+// ---------------------------------------------------------------------------
+// Deleted records (trigger event "Record Deleted")
+//
+// SuiteQL exposes deletions in the `deletedrecord` table. Its column names are
+// UNVERIFIED against a live account and kept here, in one place, so a sandbox
+// check can correct them without touching the query logic.
+// ---------------------------------------------------------------------------
+
+export const DELETED_RECORD_TABLE = 'deletedrecord';
+export const DELETED_RECORD_COLUMNS = {
+	deletedDate: 'deleteddate',
+	recordId: 'recordid',
+	recordType: 'recordtypeid',
+	type: 'type',
+	name: 'name',
+} as const;
+
+function sqlString(value: string): string {
+	return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+/** WHERE fragment selecting deletions of one record type (case-insensitive) */
+export function buildDeletedTypeFilter(recordType: string): string {
+	return `UPPER(t.${DELETED_RECORD_COLUMNS.recordType}) = UPPER(${sqlString(recordType)})`;
+}
+
+export function buildDeletedBaselineQuery(recordType: string): string {
+	const c = DELETED_RECORD_COLUMNS;
+	return (
+		`SELECT TO_CHAR(MAX(t.${c.deletedDate}), '${NS_TS_FORMAT}') AS ${WM_COLUMN} ` +
+		`FROM ${DELETED_RECORD_TABLE} t WHERE ${buildDeletedTypeFilter(recordType)}`
+	);
+}
+
+export function buildDeletedRecordQuery(opts: {
+	recordType: string;
+	fields: string;
+	additionalFilters: string;
+	watermark: string;
+}): string {
+	const c = DELETED_RECORD_COLUMNS;
+	const since = `TO_DATE('${opts.watermark}', '${NS_TS_FORMAT}')`;
+	const selected = opts.fields.trim() === '*' || !opts.fields.trim() ? 't.*' : opts.fields;
+	let where = `t.${c.deletedDate} >= ${since} AND ${buildDeletedTypeFilter(opts.recordType)}`;
+	if (opts.additionalFilters.trim()) where += ` ${opts.additionalFilters.trim()}`;
+	return (
+		`SELECT ${selected}, t.${c.recordId} AS ${WM_ID_COLUMN}, TO_CHAR(t.${c.deletedDate}, '${NS_TS_FORMAT}') AS ${WM_COLUMN} ` +
+		`FROM ${DELETED_RECORD_TABLE} t WHERE ${where} ORDER BY t.${c.deletedDate}, t.${c.recordId}`
 	);
 }
 
@@ -137,74 +293,320 @@ export function formatNetSuiteDate(date: Date): string {
 }
 
 // ---------------------------------------------------------------------------
-// Error parsing
+// Error inspection
+//
+// n8n wraps request failures in NodeApiError: the HTTP status is in httpCode
+// (a string), the parsed body in context.data, the original axios-style error
+// (with response.status / headers / data) in cause, and sometimes the body as
+// a JSON string in description. Bare errors carry response directly. Every
+// helper below checks all of these.
 // ---------------------------------------------------------------------------
 
-/** Find NetSuite's JSON error body wherever n8n put it (NodeApiError, Axios, raw) */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function findNetSuiteErrorBody(err: any): IDataObject | undefined {
-	const candidates = [
-		err?.context?.data,
-		err?.cause?.response?.data,
-		err?.response?.data,
-		err?.response?.body,
-		err?.description,
-	];
-	for (const c of candidates) {
-		if (!c) continue;
-		if (typeof c === 'object') return c as IDataObject;
-		if (typeof c === 'string') {
+type AnyError = any;
+
+function asObject(value: unknown): IDataObject | undefined {
+	if (value && typeof value === 'object' && !Array.isArray(value)) return value as IDataObject;
+	if (typeof value === 'string') {
+		const text = value.trim();
+		if (text.startsWith('{')) {
 			try {
-				const parsed = JSON.parse(c);
-				if (parsed && typeof parsed === 'object') return parsed as IDataObject;
+				const parsed = JSON.parse(text) as unknown;
+				if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as IDataObject;
 			} catch {
-				// not JSON
+				return undefined;
 			}
 		}
 	}
 	return undefined;
 }
 
-export function parseNetSuiteError(error: unknown): string {
-	// eslint-disable-next-line @typescript-eslint/no-explicit-any
-	const err = error as any;
-	let errorMessage = (err?.message as string) || String(error);
+/** The NetSuite error body, from whichever property n8n put it in */
+export function extractErrorBody(error: unknown): IDataObject | undefined {
+	const err = (error ?? {}) as AnyError;
+	const candidates = [
+		err.response?.data,
+		err.cause?.response?.data,
+		err.context?.data,
+		err.description,
+		err.response?.body,
+		err.cause?.response?.body,
+		err.error,
+	];
+	for (const candidate of candidates) {
+		const body = asObject(candidate);
+		if (body && (body['o:errorDetails'] || body.title || body.status || body.type || body.error)) return body;
+	}
+	return undefined;
+}
 
-	const errBody = findNetSuiteErrorBody(err);
-	if (errBody) {
-		const details = errBody['o:errorDetails'];
+/** HTTP status as a number, or undefined for network errors */
+export function extractStatusCode(error: unknown): number | undefined {
+	const err = (error ?? {}) as AnyError;
+	const candidates = [
+		err.response?.status,
+		err.cause?.response?.status,
+		err.httpCode,
+		err.statusCode,
+		err.cause?.statusCode,
+		err.cause?.status,
+		err.status,
+	];
+	for (const candidate of candidates) {
+		const n = typeof candidate === 'number' ? candidate : Number.parseInt(String(candidate ?? ''), 10);
+		if (Number.isInteger(n) && n >= 100 && n <= 599 && String(candidate).trim() === String(n)) return n;
+	}
+	return undefined;
+}
+
+export function extractResponseHeaders(error: unknown): Record<string, unknown> | undefined {
+	const err = (error ?? {}) as AnyError;
+	const headers = err.response?.headers ?? err.cause?.response?.headers;
+	if (!headers || typeof headers !== 'object') return undefined;
+	if (typeof headers.toJSON === 'function') return headers.toJSON() as Record<string, unknown>;
+	return headers as Record<string, unknown>;
+}
+
+/** All `o:errorCode` values in a NetSuite error body */
+export function netSuiteErrorCodes(body: IDataObject | undefined): string[] {
+	if (!body) return [];
+	const codes: string[] = [];
+	const details = body['o:errorDetails'];
+	if (Array.isArray(details)) {
+		for (const d of details as IDataObject[]) {
+			if (d && d['o:errorCode']) codes.push(String(d['o:errorCode']));
+		}
+	}
+	if (body['o:errorCode']) codes.push(String(body['o:errorCode']));
+	return codes;
+}
+
+const CONCURRENCY_CODES = ['CONCURRENCY_LIMIT_EXCEEDED', 'REQUEST_LIMIT_EXCEEDED'];
+
+export function isConcurrencyError(error: unknown): boolean {
+	const body = extractErrorBody(error);
+	const haystack = [...netSuiteErrorCodes(body), body ? JSON.stringify(body) : '', String((error as AnyError)?.message ?? '')]
+		.join(' ')
+		.toUpperCase();
+	return CONCURRENCY_CODES.some((code) => haystack.includes(code));
+}
+
+const NETWORK_ERROR_CODES = new Set([
+	'ECONNRESET',
+	'ECONNREFUSED',
+	'ECONNABORTED',
+	'ETIMEDOUT',
+	'ESOCKETTIMEDOUT',
+	'EPIPE',
+	'EAI_AGAIN',
+	'ENETUNREACH',
+	'EHOSTUNREACH',
+	'ERR_SOCKET_CONNECTION_TIMEOUT',
+	'UND_ERR_SOCKET',
+	'UND_ERR_CONNECT_TIMEOUT',
+	'UND_ERR_HEADERS_TIMEOUT',
+	'UND_ERR_BODY_TIMEOUT',
+]);
+
+/** A transport failure with no HTTP response (never an abort / cancellation) */
+export function isNetworkError(error: unknown): boolean {
+	if (extractStatusCode(error) !== undefined) return false;
+	const err = (error ?? {}) as AnyError;
+	const codes = [err.code, err.cause?.code, err.cause?.cause?.code, err.httpCode].map((c) => String(c ?? ''));
+	if (codes.some((c) => c === 'ERR_CANCELED' || c === 'ABORT_ERR')) return false;
+	if (err.name === 'AbortError' || err.cause?.name === 'AbortError') return false;
+	return codes.some((c) => NETWORK_ERROR_CODES.has(c));
+}
+
+// ---------------------------------------------------------------------------
+// Error messages
+// ---------------------------------------------------------------------------
+
+const STATUS_HINTS: Record<number, string> = {
+	400: "Check that field names and values match NetSuite's expected format for this record type.",
+	401: 'Authentication failed. Check the Account ID, Consumer Key, Certificate ID and private key, and that the certificate mapping in OAuth 2.0 Client Credentials Setup is active.',
+	403: 'The role mapped to this certificate is missing a permission this request needs.',
+	404: 'Record or resource not found. Verify the record type and ID exist in your NetSuite account.',
+	429: 'NetSuite rejected the request because the account concurrency limit was reached.',
+};
+
+export function parseNetSuiteError(error: unknown): string {
+	const err = (error ?? {}) as AnyError;
+	let errorMessage = String(err.message ?? error ?? 'Unknown error');
+	const body = extractErrorBody(error);
+	if (body) {
+		const details = body['o:errorDetails'];
 		if (Array.isArray(details) && details.length > 0) {
-			errorMessage = details
-				.map(
-					// eslint-disable-next-line @typescript-eslint/no-explicit-any
-					(d: any) =>
-						`${(d['o:errorCode'] as string) || 'ERROR'}: ${(d.detail as string) || (d.message as string) || ''}`,
-				)
+			errorMessage = (details as IDataObject[])
+				.map((d) => `${String(d['o:errorCode'] ?? 'ERROR')}: ${String(d.detail ?? d.message ?? '')}`)
 				.join('; ');
-		} else if (errBody.title) {
-			errorMessage = `${errBody.title as string}: ${(errBody.detail as string) || (errBody['o:errorCode'] as string) || ''}`;
+		} else if (body.title) {
+			errorMessage = `${String(body.title)}: ${String(body.detail ?? body['o:errorCode'] ?? '')}`;
+		} else if (typeof body.error === 'object' && body.error && (body.error as IDataObject).message) {
+			errorMessage = String((body.error as IDataObject).message);
 		}
 	}
 
-	// n8n reports the status as a string ("404"); other paths use numbers
-	const statusCode = Number(
-		err?.httpCode ?? err?.statusCode ?? err?.cause?.response?.status ?? err?.response?.status ?? errBody?.status,
-	);
-
-	// Add contextual help for common error codes
-	if (statusCode === 400) {
-		errorMessage += ' — Check that field names and values match NetSuite\'s expected format for this record type.';
-	} else if (statusCode === 401) {
-		errorMessage += ' — Authentication failed. Verify your M2M credentials and certificate mapping. For setup help, visit invoqtech.com';
-	} else if (statusCode === 403) {
-		errorMessage += ' — This typically requires role/permission configuration in NetSuite. For help, visit invoqtech.com';
-	} else if (statusCode === 404) {
-		errorMessage += ' — Record or resource not found. Verify the record type and ID exist in your NetSuite account.';
-	} else if (statusCode === 429) {
-		errorMessage += ' — NetSuite concurrency limit reached. Reduce parallel executions or retry later.';
-	}
-
+	const statusCode = extractStatusCode(error);
+	const hint = statusCode ? STATUS_HINTS[statusCode] : undefined;
+	if (hint && !errorMessage.includes(hint)) errorMessage += ` — ${hint}`;
 	return errorMessage;
+}
+
+// ---------------------------------------------------------------------------
+// Retry policy
+// ---------------------------------------------------------------------------
+
+export const RETRY_BASE_MS = 1000;
+export const RETRY_CAP_MS = 30000;
+export const DEFAULT_MAX_RETRIES = 4; // five attempts in total
+/** A Retry-After longer than this is not waited for: the request fails instead */
+export const RETRY_AFTER_MAX_MS = 5 * 60 * 1000;
+
+/** Retry-After as milliseconds: delta-seconds or an HTTP date */
+export function parseRetryAfter(value: string | undefined, nowMs = Date.now()): number | undefined {
+	if (value === undefined || value === null) return undefined;
+	const text = String(value).trim();
+	if (!text) return undefined;
+	if (/^\d+(\.\d+)?$/.test(text)) return Math.round(Number(text) * 1000);
+	const date = Date.parse(text);
+	if (Number.isNaN(date)) return undefined;
+	return Math.max(0, date - nowMs);
+}
+
+/** Exponential back-off with jitter: half fixed, half random, capped */
+export function backoffDelay(attempt: number, random: () => number = Math.random): number {
+	const exp = Math.min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** attempt);
+	return Math.round(exp / 2 + random() * (exp / 2));
+}
+
+export interface RetryDecision {
+	retry: boolean;
+	delayMs: number;
+	reason: string;
+}
+
+/**
+ * Decide whether a failed request is retried.
+ * - 429 and NetSuite concurrency errors: always (NetSuite did not run the request).
+ * - 502 / 503 / 504 and network errors: only for idempotent requests, because
+ *   the request may already have been processed. A record-create POST or a
+ *   Restlet POST is never retried on these: a duplicate transaction is worse
+ *   than a failure.
+ */
+export function getRetryDecision(
+	error: unknown,
+	opts: { idempotent: boolean; attempt: number; random?: () => number; nowMs?: number },
+): RetryDecision {
+	const status = extractStatusCode(error);
+	let reason = '';
+	if (status === 429) reason = 'HTTP 429';
+	else if (isConcurrencyError(error)) reason = 'concurrency limit';
+	else if (opts.idempotent && (status === 502 || status === 503 || status === 504)) reason = `HTTP ${status}`;
+	else if (opts.idempotent && isNetworkError(error)) reason = 'network error';
+	if (!reason) return { retry: false, delayMs: 0, reason: 'not retryable' };
+
+	const retryAfter = parseRetryAfter(getHeader(extractResponseHeaders(error), 'retry-after'), opts.nowMs);
+	if (retryAfter !== undefined) {
+		if (retryAfter > RETRY_AFTER_MAX_MS) {
+			return { retry: false, delayMs: 0, reason: `${reason}, Retry-After too long` };
+		}
+		return { retry: true, delayMs: retryAfter, reason: `${reason}, Retry-After` };
+	}
+	return { retry: true, delayMs: backoffDelay(opts.attempt, opts.random), reason };
+}
+
+export function isIdempotentMethod(method: string | undefined): boolean {
+	return ['GET', 'HEAD', 'OPTIONS', 'PUT', 'DELETE'].includes(String(method ?? 'GET').toUpperCase());
+}
+
+export interface RetryOptions {
+	/** Retries after the first attempt. 0 disables retrying. */
+	maxRetries?: number;
+	/** Whether the request may be repeated safely after a 5xx or network error */
+	idempotent?: boolean;
+	sleep?: (ms: number) => Promise<void>;
+	random?: () => number;
+	onRetry?: (info: { attempt: number; delayMs: number; reason: string }) => void;
+}
+
+/** Run `send`, retrying per getRetryDecision. Pure apart from the injected sleep. */
+export async function requestWithRetry<T>(send: () => Promise<T>, opts: RetryOptions = {}): Promise<T> {
+	const maxRetries = Math.max(0, Math.floor(opts.maxRetries ?? DEFAULT_MAX_RETRIES));
+	const idempotent = opts.idempotent ?? false;
+	const wait = opts.sleep ?? sleep;
+	for (let attempt = 0; ; attempt++) {
+		let failure: unknown;
+		try {
+			return await send();
+		} catch (error) {
+			failure = error;
+		}
+		// The error is already a NodeApiError from n8n's request helper: rethrow it unchanged.
+		if (attempt >= maxRetries) throw failure;
+		const decision = getRetryDecision(failure, { idempotent, attempt, random: opts.random });
+		if (!decision.retry) throw failure;
+		opts.onRetry?.({ attempt: attempt + 1, delayMs: decision.delayMs, reason: decision.reason });
+		await wait(decision.delayMs);
+	}
+}
+
+type RequestContext = IExecuteFunctions | IPollFunctions | ILoadOptionsFunctions;
+
+/**
+ * Every NetSuite call from the nodes goes through here: authentication by the
+ * credential, plus the retry policy above. `idempotent` defaults from the
+ * HTTP method; pass it explicitly for SuiteQL (POST but read-only) and for
+ * writes that must never repeat.
+ */
+export async function netSuiteRequest(
+	this: RequestContext,
+	options: IHttpRequestOptions,
+	retry: { maxRetries?: number; idempotent?: boolean } = {},
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any
+): Promise<any> {
+	const idempotent = retry.idempotent ?? isIdempotentMethod(options.method);
+	return await requestWithRetry(
+		async () => await this.helpers.httpRequestWithAuthentication.call(this, 'netSuiteInvoqApi', options),
+		{
+			maxRetries: retry.maxRetries,
+			idempotent,
+			onRetry: ({ attempt, delayMs, reason }) =>
+				this.logger.warn(
+					`NetSuite request ${options.method ?? 'GET'} ${options.url} failed (${reason}); retry ${attempt} in ${delayMs} ms`,
+				),
+		},
+	);
+}
+
+// ---------------------------------------------------------------------------
+// SuiteQL output
+// ---------------------------------------------------------------------------
+
+const SAFE_NUMBER = /^-?(0|[1-9]\d*)(\.\d+)?$/;
+
+/** 'T'/'F' to booleans and plain decimal strings to numbers when exact */
+export function convertSuiteQlValue(value: unknown): unknown {
+	if (value === 'T') return true;
+	if (value === 'F') return false;
+	if (typeof value === 'string' && SAFE_NUMBER.test(value)) {
+		const n = Number(value);
+		const integerPart = value.replace(/^-/, '').split('.')[0];
+		if (Number.isFinite(n) && Number(integerPart) <= Number.MAX_SAFE_INTEGER) {
+			// Only when the conversion round-trips (no lost precision in the decimals)
+			if (!value.includes('.') || String(n) === value.replace(/0+$/, '').replace(/\.$/, '')) return n;
+		}
+	}
+	return value;
+}
+
+export function shapeSuiteQlRow(row: IDataObject, opts: { stripLinks: boolean; convertTypes: boolean }): IDataObject {
+	const out: IDataObject = {};
+	for (const [key, value] of Object.entries(row)) {
+		if (opts.stripLinks && key === 'links') continue;
+		out[key] = opts.convertTypes ? (convertSuiteQlValue(value) as IDataObject[string]) : value;
+	}
+	return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -246,15 +648,11 @@ const catalogCache = new Map<string, { at: number; types: string[] }>();
 const catalogInFlight = new Map<string, Promise<string[]>>();
 
 async function fetchCatalog(context: ILoadOptionsFunctions, accountId: string): Promise<string[]> {
-	const response = (await context.helpers.httpRequestWithAuthentication.call(
-		context,
-		'netSuiteInvoqApi',
-		{
-			method: 'GET',
-			url: `${buildSuiteTalkBaseUrl(accountId)}/record/v1/metadata-catalog`,
-			headers: { Prefer: 'transient' },
-		} as IHttpRequestOptions,
-	)) as IDataObject;
+	const response = (await netSuiteRequest.call(context, {
+		method: 'GET',
+		url: `${buildSuiteTalkBaseUrl(accountId)}/record/v1/metadata-catalog`,
+		headers: { Prefer: 'transient' },
+	})) as IDataObject;
 	const names = ((response?.items as Array<{ name?: string }>) || [])
 		.map((item) => item.name)
 		.filter((name): name is string => Boolean(name));
@@ -350,3 +748,175 @@ export const SUITEQL_TEMPLATES: Record<string, string> = {
 	recentVendorBills:
 		"SELECT id, tranid, entity, trandate, foreigntotal FROM transaction WHERE type = 'VendBill' AND trandate >= SYSDATE - 30 ORDER BY trandate DESC",
 };
+
+// ---------------------------------------------------------------------------
+// JSON parameters
+// ---------------------------------------------------------------------------
+
+/**
+ * Read a JSON parameter that may arrive as a string (typed by the user) or as
+ * an already-parsed value (an expression such as `={{ $json }}`). Throws a
+ * plain Error with a readable message; callers wrap it with the item index.
+ */
+export function parseJsonInput(
+	value: unknown,
+	label: string,
+	options: { allowArray?: boolean } = {},
+): IDataObject | IDataObject[] {
+	let parsed: unknown = value;
+	if (value === undefined || value === null) return {};
+	if (typeof value === 'string') {
+		const text = value.trim();
+		if (!text) return {};
+		let parseError: string | undefined;
+		try {
+			parsed = JSON.parse(text);
+		} catch (error) {
+			parseError = (error as Error).message;
+		}
+		if (parseError !== undefined) {
+			const preview = text.length > 100 ? `${text.slice(0, 100)}...` : text;
+			throw new Error(`Invalid JSON in ${label}: ${parseError}. Value: ${preview}`);
+		}
+	}
+	if (Array.isArray(parsed)) {
+		if (options.allowArray) return parsed as IDataObject[];
+		throw new Error(`${label} must be a JSON object, not an array`);
+	}
+	if (parsed === null || typeof parsed !== 'object') {
+		throw new Error(`${label} must be a JSON object, got ${parsed === null ? 'null' : typeof parsed}`);
+	}
+	return parsed as IDataObject;
+}
+
+// ---------------------------------------------------------------------------
+// Record URL helpers
+// ---------------------------------------------------------------------------
+
+/** Path segment for a record reference: an internal ID, or `eid:<external id>` */
+export function encodeRecordRef(id: string): string {
+	const value = String(id);
+	if (value.startsWith('eid:')) return `eid:${encodeURIComponent(value.slice(4))}`;
+	return encodeURIComponent(value);
+}
+
+/** Query string for write options: replace=<sublists> and replaceSelectedFields=true */
+export function buildWriteQs(options: { replaceSublists?: string; replaceSelectedFields?: boolean }): IDataObject {
+	const qs: IDataObject = {};
+	const sublists = String(options.replaceSublists ?? '')
+		.split(',')
+		.map((name) => name.trim())
+		.filter(Boolean);
+	if (sublists.length) qs.replace = sublists.join(',');
+	if (options.replaceSelectedFields) qs.replaceSelectedFields = 'true';
+	return qs;
+}
+
+export function buildTransformPath(fromType: string, id: string, toType: string): string {
+	return `${fromType}/${encodeRecordRef(id)}/!transform/${toType}`;
+}
+
+/** Upsert path. v1 kept its historical `{field}={value}` form; v2 uses `eid:{value}` */
+export function buildUpsertPath(
+	recordType: string,
+	externalIdValue: string,
+	typeVersion: number,
+	externalIdField = 'externalid',
+): string {
+	if (typeVersion >= 2) return `${recordType}/eid:${encodeURIComponent(externalIdValue)}`;
+	return `${recordType}/${externalIdField}=${externalIdValue}`;
+}
+
+// ---------------------------------------------------------------------------
+// Write responses (POST / PATCH / PUT return 204 + Location, no body)
+// ---------------------------------------------------------------------------
+
+export interface FullResponse {
+	body?: unknown;
+	headers?: Record<string, unknown>;
+	statusCode?: number;
+}
+
+export function getHeader(headers: Record<string, unknown> | undefined, name: string): string | undefined {
+	if (!headers) return undefined;
+	const wanted = name.toLowerCase();
+	for (const [key, value] of Object.entries(headers)) {
+		if (key.toLowerCase() === wanted) {
+			if (Array.isArray(value)) return value.length ? String(value[0]) : undefined;
+			return value === undefined || value === null ? undefined : String(value);
+		}
+	}
+	return undefined;
+}
+
+/** Last path segment of a Location header, decoded, without query string */
+export function extractIdFromLocation(location: string | undefined): string | undefined {
+	if (!location) return undefined;
+	const path = location.split(/[?#]/)[0].replace(/\/+$/, '');
+	const segment = path.slice(path.lastIndexOf('/') + 1);
+	if (!segment) return undefined;
+	try {
+		return decodeURIComponent(segment);
+	} catch {
+		return segment;
+	}
+}
+
+export function buildWriteResult(response: unknown, fallbackId?: string): IDataObject {
+	const res = (response ?? {}) as FullResponse;
+	const location = getHeader(res.headers, 'location');
+	const id = extractIdFromLocation(location) ?? fallbackId ?? null;
+	return { success: true, id, location: location ?? null };
+}
+
+// ---------------------------------------------------------------------------
+// Pagination
+// ---------------------------------------------------------------------------
+
+/** NetSuite's maximum page size for SuiteQL and record collections */
+export const NETSUITE_MAX_PAGE_SIZE = 1000;
+
+/**
+ * Page size for a request. One size is used for every page of a run, so each
+ * offset is a multiple of the page size; the last page is trimmed instead.
+ */
+export function pageSizeFor(returnAll: boolean, limit: number): number {
+	if (returnAll) return NETSUITE_MAX_PAGE_SIZE;
+	const n = Math.floor(Number(limit));
+	if (!Number.isFinite(n) || n < 1) return 1;
+	return Math.min(NETSUITE_MAX_PAGE_SIZE, n);
+}
+
+export interface Page {
+	items: IDataObject[];
+	hasMore: boolean;
+}
+
+/**
+ * Fetch pages until `limit` rows are collected (or all rows with returnAll),
+ * the API reports no more data, or `maxPages` is reached. `truncated` is true
+ * only when the page cap stopped the loop while more data existed.
+ */
+export async function collectPages(
+	fetchPage: (limit: number, offset: number) => Promise<Page>,
+	opts: { returnAll: boolean; limit: number; maxPages?: number },
+): Promise<{ items: IDataObject[]; truncated: boolean; pages: number }> {
+	const pageSize = pageSizeFor(opts.returnAll, opts.limit);
+	const target = opts.returnAll ? Infinity : Math.max(1, Math.floor(Number(opts.limit)) || 1);
+	const maxPages = opts.maxPages ?? MAX_PAGES;
+	const items: IDataObject[] = [];
+	let offset = 0;
+	let pages = 0;
+	for (;;) {
+		if (pages >= maxPages) return { items, truncated: true, pages };
+		pages++;
+		const page = await fetchPage(pageSize, offset);
+		items.push(...page.items);
+		if (items.length >= target) {
+			items.length = target;
+			return { items, truncated: false, pages };
+		}
+		if (!page.hasMore || page.items.length === 0) return { items, truncated: false, pages };
+		offset += page.items.length;
+	}
+}

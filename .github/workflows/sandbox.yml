@@ -1,0 +1,70 @@
+# Live smoke test against a NetSuite sandbox. Runs nightly and on demand.
+# Needs repository secrets NS_ACCOUNT_ID, NS_CONSUMER_KEY, NS_CERT_ID and
+# NS_PRIVATE_KEY (the PEM). Skips cleanly when they are not configured, e.g.
+# in forks. Point it at a sandbox account only.
+name: Sandbox smoke test
+
+on:
+  workflow_dispatch:
+    inputs:
+      write:
+        description: 'Also run the write round trip (creates and deletes one customer)'
+        type: boolean
+        default: false
+      record_type:
+        description: 'Record type for the read checks'
+        default: 'customer'
+  schedule:
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sandbox-smoke
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    env:
+      NS_ACCOUNT_ID: ${{ secrets.NS_ACCOUNT_ID }}
+      NS_CONSUMER_KEY: ${{ secrets.NS_CONSUMER_KEY }}
+      NS_CERT_ID: ${{ secrets.NS_CERT_ID }}
+      NS_PRIVATE_KEY: ${{ secrets.NS_PRIVATE_KEY }}
+      NS_SMOKE_SUBSIDIARY: ${{ vars.NS_SMOKE_SUBSIDIARY }}
+    steps:
+      - name: Check for sandbox secrets
+        id: secrets
+        run: |
+          if [ -n "$NS_ACCOUNT_ID" ] && [ -n "$NS_CONSUMER_KEY" ] && [ -n "$NS_CERT_ID" ] && [ -n "$NS_PRIVATE_KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::NetSuite sandbox secrets are not configured; skipping the smoke test."
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.secrets.outputs.present == 'true'
+
+      - name: Set up Node.js
+        if: steps.secrets.outputs.present == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install and build
+        if: steps.secrets.outputs.present == 'true'
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+
+      - name: Smoke test
+        if: steps.secrets.outputs.present == 'true'
+        env:
+          # The write round trip is opt-in: the manual "write" input, or the
+          # repository variable NS_SMOKE_WRITE=1 for nightly runs.
+          NS_SMOKE_WRITE: ${{ (inputs.write || vars.NS_SMOKE_WRITE == '1') && '1' || '0' }}
+          RECORD_TYPE: ${{ inputs.record_type || 'customer' }}
+        run: node scripts/smoke-test.mjs "$RECORD_TYPE"

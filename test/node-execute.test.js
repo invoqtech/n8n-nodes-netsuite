@@ -1,4 +1,5 @@
-// Offline tests of NetSuite.execute(): every resource/operation, paging, item handling and errors.
+// Offline tests of NetSuite.execute() (node version 2): every resource/operation, paging,
+// item handling, and NetSuite errors wrapped exactly as n8n-core wraps them (NodeApiError).
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { NetSuite } = require('../dist/nodes/NetSuite/NetSuite.node.js');
@@ -37,24 +38,23 @@ test('record getAll (limit) makes one call with the limit', async () => {
 		responses: [{ items: [{ id: '1' }, { id: '2' }], links: [{ rel: 'next', href: `${REST}/record/v1/customer?limit=2&offset=2` }] }],
 	});
 	assert.equal(calls.length, 1);
-	assert.deepEqual(calls[0].qs, { limit: 2 });
+	assert.deepEqual(calls[0].qs, { limit: 2, offset: 0 });
 	assert.deepEqual(json.map((r) => r.id), ['1', '2']);
 });
 
-test('record getAll (return all) follows next links and drops qs on later pages', async () => {
-	const next = (o) => ({ rel: 'next', href: `${REST}/record/v1/customer?limit=1000&offset=${o}` });
+test('record getAll (return all) pages by offset until hasMore is false', async () => {
+	const page = (n, more) => ({ items: Array.from({ length: n }, (_, i) => ({ id: String(i) })), hasMore: more });
 	const { calls, json } = await run({
 		params: rec('getAll', { recordReturnAll: true }),
-		responses: [
-			{ items: [{ id: '1' }], links: [next(1000)] },
-			{ items: [{ id: '2' }], links: [next(2000)] },
-			{ items: [{ id: '3' }], links: [{ rel: 'self', href: 'x' }] },
-		],
+		responses: [page(1000, true), page(1000, true), page(3, false)],
 	});
-	assert.deepEqual(calls.map((c) => c.url), [`${REST}/record/v1/customer`, next(1000).href, next(2000).href]);
-	assert.deepEqual(calls[0].qs, { limit: 1000 });
-	assert.deepEqual(calls[1].qs, {}, 'next href already carries limit/offset');
-	assert.deepEqual(json.map((r) => r.id), ['1', '2', '3']);
+	assert.deepEqual(calls.map((c) => c.qs), [
+		{ limit: 1000, offset: 0 },
+		{ limit: 1000, offset: 1000 },
+		{ limit: 1000, offset: 2000 },
+	]);
+	assert.ok(calls.every((c) => c.url === `${REST}/record/v1/customer`));
+	assert.equal(json.length, 2003);
 });
 
 test('record create posts the JSON fields', async () => {
@@ -120,14 +120,24 @@ test('record type from a resource locator in "list" mode is used as-is', async (
 test('suiteql custom query: one page, transient header, limit/offset', async () => {
 	const { calls, json } = await run({
 		params: { resource: 'suiteql', operation: 'execute', queryTemplate: 'custom', query: 'SELECT id FROM customer', returnAll: false, limit: 50 },
-		responses: [{ items: [{ id: '1' }], hasMore: true }],
+		responses: [{ items: [{ id: '1' }], hasMore: false }],
 	});
-	assert.equal(calls.length, 1, 'no paging when Return All is off, even if hasMore');
+	assert.equal(calls.length, 1);
 	assert.equal(calls[0].url, `${REST}/query/v1/suiteql`);
 	assert.deepEqual(calls[0].qs, { limit: 50, offset: 0 });
 	assert.deepEqual(calls[0].body, { q: 'SELECT id FROM customer' });
 	assert.equal(calls[0].headers.Prefer, 'transient');
 	assert.deepEqual(json, [{ id: '1' }]);
+});
+
+test('suiteql with a limit above one page keeps paging until the limit is reached', async () => {
+	const page = (n, more) => ({ items: Array.from({ length: n }, (_, i) => ({ i })), hasMore: more });
+	const { calls, json } = await run({
+		params: { resource: 'suiteql', operation: 'execute', queryTemplate: 'custom', query: 'SELECT 1', returnAll: false, limit: 1500 },
+		responses: [page(1000, true), page(1000, true)],
+	});
+	assert.equal(calls.length, 2);
+	assert.equal(json.length, 1500);
 });
 
 test('suiteql return all pages by offset until hasMore is false', async () => {
@@ -170,7 +180,7 @@ test('restlet GET sends script, deploy and extra params', async () => {
 	});
 	assert.equal(calls[0].method, 'GET');
 	assert.equal(calls[0].url, RESTLET);
-	assert.deepEqual(calls[0].qs, { script: 123, deploy: 2, a: '1' });
+	assert.deepEqual(calls[0].qs, { script: '123', deploy: '2', a: '1' });
 	assert.equal(calls[0].body, undefined);
 });
 
@@ -229,22 +239,29 @@ test('a NetSuite 401 adds the M2M credential hint', async () => {
 	assert.match(json[0].error, /Authentication failed/);
 });
 
-test('a concurrency limit (429 SSS_REQUEST_LIMIT_EXCEEDED) is identifiable', async () => {
-	const { json } = await run({ continueOnFail: true, params: rec('get', { recordId: '1' }), responses: [NS_429()] });
+test('a concurrency limit (429) with retries off reports the NetSuite error code', async () => {
+	const { json, calls } = await run({
+		continueOnFail: true,
+		params: rec('get', { recordId: '1', requestOptions: { maxRetries: 0 } }),
+		responses: [NS_429()],
+	});
+	assert.equal(calls.length, 1);
 	assert.match(json[0].error, /SSS_REQUEST_LIMIT_EXCEEDED/);
+});
+
+test('a concurrency limit (429) is retried and the item then succeeds', async () => {
+	const { json, calls } = await run({
+		params: rec('get', { recordId: '1' }),
+		responses: [netsuiteHttpError(429, nsErrorBody(429, 'Too Many Requests', 'SSS_REQUEST_LIMIT_EXCEEDED', 'x'), { 'retry-after': '0' }), { id: '1' }],
+	});
+	assert.equal(calls.length, 2);
+	assert.deepEqual(json, [{ id: '1' }]);
 });
 
 test('without continueOnFail an API error stops the node with the item index', async () => {
 	await assert.rejects(
 		run({ params: rec('get', { recordId: '999' }), responses: [NS_404()] }),
 		(e) => e.name === 'NodeOperationError' && e.context?.itemIndex === 0,
-	);
-});
-
-test('record upsert rejects a match field other than externalid without calling NetSuite', async () => {
-	await assert.rejects(
-		run({ params: rec('upsert', { externalIdField: 'custentity_code', externalIdValue: 'X', fields: { jsonFields: '{}' } }) }),
-		/External ID only/,
 	);
 });
 
