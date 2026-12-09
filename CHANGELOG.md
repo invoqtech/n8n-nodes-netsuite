@@ -11,6 +11,7 @@ Both nodes are now versioned. Existing nodes stay on version 1 and keep their be
 - **Create or Update URL** (v2) — uses `PUT /record/v1/{type}/eid:{value}` with the value URL-encoded. The External ID Field parameter is gone in v2.
 - **JSON fields set by an expression** — `Fields` and the Restlet body accept an object as well as text; invalid JSON names the item.
 - **Limits above 1000** — pages of up to 1000 rows are requested until the limit is reached (SuiteQL in both versions, Get Many in v2). (v2) Hitting the 500-page safety cap with more data left is an error unless **Allow Truncated Results** is on.
+- **SuiteQL silently stopped at 100,000 rows** — NetSuite serves at most 100,000 rows of one query and then reports no more pages. (v2) The node now fails with advice instead of returning a partial result (or returns it with **Allow Truncated Results**); version 1 nodes keep their output and show a warning. Get Many uses the same check.
 - **pairedItem** — every output item, including continue-on-fail errors, links back to its input item.
 - **Trigger "Record Updated" missed records** (v2) — records created after one poll and edited before the next were never emitted. Updated now means modified since the last poll and after creation.
 - **Trigger on transactions** (v2) — salesOrder, invoice, vendorBill and 13 other transaction types poll the SuiteQL `transaction` table by type code with `createddate`.
@@ -21,6 +22,7 @@ Both nodes are now versioned. Existing nodes stay on version 1 and keep their be
 - **Retries** — HTTP 429 and NetSuite concurrency errors are retried with `Retry-After` or exponential back-off; 502/503/504 and network errors only for requests that are safe to repeat. Record creates and Restlet POSTs are never repeated after a timeout. **Max Retries** option (v2).
 - **Idempotent create** (v2) — optional **External ID** on Create sends an upsert to `eid:{value}`, which is safe to retry.
 - **Record > Transform** (v2), **Filter (q)** and **Fetch Full Records** on Get Many (v2), **Replace Sublists** and **Replace Selected Fields** on writes (v2).
+- **SuiteQL Page By Column** (v2) — reads results beyond 100,000 rows: the query is ordered by a unique whole-number column such as `id` and read in passes, each starting after the last value. Checked in a sandbox: 191,696 rows in 192 requests.
 - **SuiteQL Convert Types** (v2); `links` is removed from SuiteQL rows (v2).
 - **Restlet script and deployment IDs as text** (v2), e.g. `customscript_x`.
 - **Trigger event Record Deleted** (v2), from the SuiteQL `deletedrecord` table.

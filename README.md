@@ -38,6 +38,7 @@ Both nodes now have a **version 2**. New nodes are created as version 2; nodes a
 | Create or Update URL | `/{type}/{field}={value}` | `/{type}/eid:{value}` (NetSuite's external ID form) |
 | Record Get Many with a limit above 1000 | NetSuite error | Pages of 1000 until the limit is reached |
 | More rows than the 500-page safety cap | Silently truncated | Error, unless **Allow Truncated Results** is on |
+| SuiteQL result over 100,000 rows | Silently stops at 100,000 (now with a warning) | Error, or read it all with **Page By Column** |
 | SuiteQL rows | Include `links` | `links` removed; optional **Convert Types** |
 | Restlet Script / Deploy ID | Numbers | Text: `customscript_…` / `customdeploy_…` or numbers |
 | Trigger "Record Updated" | Missed records created after one poll and edited before the next | Any record modified after it was created |
@@ -145,6 +146,8 @@ Replace the internal IDs with ones from your account. On Update, sent lines are 
 
 Write a query or start from a template (active customers, open invoices, recent sales orders and vendor bills, inventory levels, employees). With **Return All**, end the query with `ORDER BY` (for example `ORDER BY t.id`) so pages cannot overlap.
 
+NetSuite serves at most 100,000 rows of one query. To read more, set **Options > Page By Column** to a column of the result that is a unique whole number, usually `id`. The node then orders the query by that column and reads it in passes of up to 100,000 rows. Your own `ORDER BY` is not needed in that case, and a join must still return each value of the column once.
+
 ```sql
 SELECT t.id, t.tranid, t.trandate, c.companyname
 FROM transaction t JOIN customer c ON t.entity = c.id
@@ -239,6 +242,7 @@ The certificate API's response formats could not be verified; see [VERIFY_IN_SAN
 | `Token exchange failed (HTTP 401)` | M2M grant disabled on the integration, or mapping revoked |
 | `… The role mapped to this certificate is missing a permission…` (403) | Add the permission from [NetSuite setup](#netsuite-setup) |
 | `Pagination stopped at the 500-page safety limit…` | Narrow the query or set a Limit, or turn on Allow Truncated Results |
+| `NetSuite returned 100000 of … rows and then stopped…` | Set SuiteQL option Page By Column (for example `id`), narrow the query, or turn on Allow Truncated Results |
 | A version 1 trigger never fires on a transaction type | Use a version 2 trigger, which polls the `transaction` table |
 
 `scripts/smoke-test.mjs` checks a sandbox without n8n.
