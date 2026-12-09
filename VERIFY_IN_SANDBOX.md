@@ -33,6 +33,7 @@ assumption.
 | 2 | Upsert URL `eid:` creates, then updates the same record | Confirmed; external IDs with a space or `/` not run |
 | 3 | Idempotent create retries | Confirmed (two PUTs, one internal ID) |
 | 4 | Page size and paging | Confirmed for SuiteQL (`transaction`) and a record collection (`invoice`): limit 1000 + offset, `hasMore`, no repeated rows. Limit 1001 is rejected (`INVALID_PARAMETER`) and an offset that is not a multiple of the limit is rejected (`INVALID_OFFSET`), so the one-page-size-per-run rule is required |
+| 4b | SuiteQL row cap | Confirmed: at row 100,000 NetSuite answers `hasMore: false` with `totalResults` 191,696, and offset 100,000 is rejected (HTTP 404 `INVALID_PARAMETER`). Page By Column read all 191,696 `transaction` rows, all unique ([run 48379919397](https://github.com/invoqtech/n8n-nodes-netsuite/actions/runs/48379919397)). Whether record collections have the same cap was not seen |
 | 5 | Record collection filter `q` | Confirmed for `email START_WITH "a"`; whether it matches upper case was not seen |
 | 6 | Transaction trigger mapping | Partly: 12 of 16 type codes seen. `CashSale`, `Estimate`, `ItemRcpt`, `TrnfrOrd` have no rows in this account |
 | 7 | "Record Updated" definition (trigger v2) | Confirmed for customer: a record created through REST has modified = created. In `transaction`, 90,816 of 191,696 rows have modified = created and none has modified < created; a transaction created through the UI was not checked |

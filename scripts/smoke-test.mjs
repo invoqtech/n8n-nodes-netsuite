@@ -238,6 +238,46 @@ await step('11. "Record Updated": never-edited records have modified = created',
 	return `${await count('customer', u.DEFAULT_CREATED_FIELD)}; ${await count(u.TRANSACTION_TABLE, u.TRANSACTION_CREATED_FIELD)}`;
 });
 
+await step('12. SuiteQL 100,000-row cap: detected, and key-based paging continues past it', async () => {
+	const max = u.NETSUITE_MAX_PAGE_SIZE;
+	const cap = u.SUITEQL_MAX_ROWS;
+	const q = `SELECT id FROM ${u.TRANSACTION_TABLE}`;
+	const page = async (query, limit, offset) => {
+		const r = await suiteql(query, limit, offset);
+		return { items: r.items || [], hasMore: Boolean(r.hasMore), totalResults: u.readTotalResults(r) };
+	};
+	const first = await page(u.buildKeysetQuery(q, 'id'), max, 0);
+	if (!(first.totalResults > cap)) return `transaction has ${first.totalResults ?? '?'} rows: cap not reachable`;
+	// The last page NetSuite serves: the node's cap detection must fire here
+	const tail = await u.collectPages(async (limit, offset) => page(u.buildKeysetQuery(q, 'id'), limit, cap - max + offset), {
+		returnAll: true,
+		limit: max,
+		rowCap: max,
+	});
+	if (!tail.capped) throw new Error(`cap not detected: hasMore false expected with totalResults ${tail.totalResults} at row ${cap}`);
+	const past = await probe(async () => `accepted, ${(await suiteql(q, max, cap)).items.length} rows`);
+	if (!past.startsWith('rejected')) throw new Error(`offset ${cap} was expected to be rejected, but: ${past}`);
+	// Continue after the last key, as "Page By Column" does
+	const lastId = tail.items[tail.items.length - 1].id;
+	const next = await page(u.buildKeysetQuery(q, 'id', lastId), max, 0);
+	if (!next.items.length) throw new Error('no rows after the cap');
+	if (!(BigInt(next.items[0].id) > BigInt(lastId))) throw new Error(`first id after the cap is ${next.items[0].id}, not above ${lastId}`);
+	if (next.totalResults !== first.totalResults - cap) {
+		throw new Error(`rows after the cap: ${next.totalResults}, expected ${first.totalResults - cap}`);
+	}
+	let full = '';
+	if (process.env.NS_SMOKE_FULL_READ === '1') {
+		const started = Date.now();
+		const all = await u.collectByKey(page, { query: q, keyColumn: 'id', returnAll: true, limit: max });
+		const unique = new Set(all.items.map((i) => i.id)).size;
+		if (unique !== all.items.length || Math.abs(all.items.length - first.totalResults) > 50) {
+			throw new Error(`full read returned ${all.items.length} rows (${unique} unique), expected about ${first.totalResults}`);
+		}
+		full = `; full read: ${all.items.length} unique rows in ${all.pages} requests, ${Math.round((Date.now() - started) / 1000)}s`;
+	}
+	return `${first.totalResults} rows; capped at ${cap} (offset ${cap}: ${past}); ${next.totalResults} rows remain after id ${lastId}${full}`;
+});
+
 if (process.env.NS_SMOKE_WRITE === '1') {
 	const externalId = `n8n-smoke-${Date.now()}`;
 	const recordBase = `${base}/record/v1/customer`;
