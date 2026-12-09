@@ -18,6 +18,34 @@ NS_PRIVATE_KEY_FILE=./private.pem NS_SMOKE_WRITE=1 node scripts/smoke-test.mjs c
 `NS_SMOKE_WRITE=1` creates, reads, updates and deletes one customer whose
 external ID starts with `n8n-smoke-`. Use a sandbox.
 
+## Status
+
+Checked against a NetSuite sandbox on 2026-12-09 with the smoke test and the
+write round trip ([run 48374842144](https://github.com/invoqtech/n8n-nodes-netsuite/actions/runs/48374842144)).
+"Confirmed" means the smoke test observed it; everything else is still an
+assumption.
+
+| # | Item | Status |
+|---|---|---|
+| 1 | Write responses: 204 + `Location` ending in the internal ID, also for upsert | Confirmed (PUT and PATCH; POST and Transform not run) |
+| 2 | Upsert URL `eid:` creates, then updates the same record | Confirmed; external IDs with a space or `/` not run |
+| 3 | Idempotent create retries | Confirmed (two PUTs, one internal ID) |
+| 4 | Page size and paging | Open |
+| 5 | Record collection filter `q` | Open |
+| 6 | Transaction trigger mapping | Partly: 12 of 16 type codes seen. `CashSale`, `Estimate`, `ItemRcpt`, `TrnfrOrd` have no rows in this account |
+| 7 | "Record Updated" definition (trigger v2) | Open |
+| 8 | Deleted records | Partly: table `deletedrecord` and all five columns exist; the value of `recordtypeid` for a customer and a sales order was not compared |
+| 9 | Transform | Open |
+| 10 | Sublist replace options | Open |
+| 11 | Concurrency errors and Retry-After | Open |
+| 12 | Restlet string IDs | Open |
+| 13 | Certificate API | Open |
+| 14 | preAuthentication persistence | Open |
+
+Also confirmed: a GET for a missing record returns HTTP 404 with
+`o:errorCode` `NONEXISTENT_ID`, and REST field names are camelCase
+(`companyName`, `externalId`).
+
 ---
 
 ## 1. Write responses (Create / Update / Upsert / Transform)
