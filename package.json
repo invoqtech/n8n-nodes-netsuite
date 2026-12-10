@@ -71,11 +71,11 @@
 		"strict": true
 	},
 	"devDependencies": {
-		"@n8n/node-cli": "^0.52.5",
-		"eslint": "9.32.0",
-		"n8n-workflow": "^2.12.0",
-		"prettier": "3.6.2",
-		"typescript": "5.9.2"
+		"@n8n/node-cli": "^1.5.2",
+		"eslint": "10.16.0",
+		"n8n-workflow": "^3.5.0",
+		"prettier": "3.10.2",
+		"typescript": "7.0.2"
 	},
 	"peerDependencies": {
 		"n8n-workflow": "*"
