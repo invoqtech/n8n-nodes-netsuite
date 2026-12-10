@@ -1,7 +1,12 @@
 # Live smoke test against a NetSuite sandbox. Runs nightly and on demand.
-# Needs repository secrets NS_ACCOUNT_ID, NS_CONSUMER_KEY, NS_CERT_ID and
-# NS_PRIVATE_KEY (the PEM). Skips cleanly when they are not configured, e.g.
-# in forks. Point it at a sandbox account only.
+# Needs secrets NS_ACCOUNT_ID, NS_CONSUMER_KEY, NS_CERT_ID and NS_PRIVATE_KEY
+# (the PEM), preferably stored on the "sandbox" GitHub Environment rather than
+# as repository secrets. Skips cleanly when they are not configured, and never
+# runs outside invoqtech/n8n-nodes-netsuite (e.g. in forks). Point it at a
+# sandbox account only.
+#
+# This repository is public, so the run logs are public too: the smoke test
+# prints sandbox record data. Keep the sandbox free of real customer data.
 name: Sandbox smoke test
 
 on:
@@ -25,8 +30,8 @@ on:
   schedule:
     - cron: '17 3 * * *'
 
-permissions:
-  contents: read
+# No default token permissions; the job asks for what it needs.
+permissions: {}
 
 concurrency:
   group: sandbox-smoke
@@ -34,33 +39,44 @@ concurrency:
 
 jobs:
   smoke:
+    name: smoke
+    if: github.repository == 'invoqtech/n8n-nodes-netsuite'
     runs-on: ubicloud-standard-2
-    env:
-      NS_ACCOUNT_ID: ${{ secrets.NS_ACCOUNT_ID }}
-      NS_CONSUMER_KEY: ${{ secrets.NS_CONSUMER_KEY }}
-      NS_CERT_ID: ${{ secrets.NS_CERT_ID }}
-      NS_PRIVATE_KEY: ${{ secrets.NS_PRIVATE_KEY }}
-      NS_SMOKE_SUBSIDIARY: ${{ vars.NS_SMOKE_SUBSIDIARY }}
+    timeout-minutes: 30
+    # Lets the owner attach required reviewers / branch restrictions and keep
+    # the NetSuite secrets on the environment instead of the repository.
+    environment: sandbox
+    permissions:
+      contents: read
     steps:
+      # Only booleans reach this step, never the secret values.
       - name: Check for sandbox secrets
         id: secrets
+        env:
+          HAS_ACCOUNT_ID: ${{ secrets.NS_ACCOUNT_ID != '' }}
+          HAS_CONSUMER_KEY: ${{ secrets.NS_CONSUMER_KEY != '' }}
+          HAS_CERT_ID: ${{ secrets.NS_CERT_ID != '' }}
+          HAS_PRIVATE_KEY: ${{ secrets.NS_PRIVATE_KEY != '' }}
         run: |
-          if [ -n "$NS_ACCOUNT_ID" ] && [ -n "$NS_CONSUMER_KEY" ] && [ -n "$NS_CERT_ID" ] && [ -n "$NS_PRIVATE_KEY" ]; then
+          if [ "$HAS_ACCOUNT_ID" = true ] && [ "$HAS_CONSUMER_KEY" = true ] && [ "$HAS_CERT_ID" = true ] && [ "$HAS_PRIVATE_KEY" = true ]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
             echo "::notice::NetSuite sandbox secrets are not configured; skipping the smoke test."
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.secrets.outputs.present == 'true'
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
         if: steps.secrets.outputs.present == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: '.nvmrc'
-          cache: 'npm'
+          # No dependency cache in a job that holds secrets (cache poisoning).
+          package-manager-cache: false
 
       - name: Install and build
         if: steps.secrets.outputs.present == 'true'
@@ -71,10 +87,23 @@ jobs:
       - name: Smoke test
         if: steps.secrets.outputs.present == 'true'
         env:
+          # The secrets are given to this step only.
+          NS_ACCOUNT_ID: ${{ secrets.NS_ACCOUNT_ID }}
+          NS_CONSUMER_KEY: ${{ secrets.NS_CONSUMER_KEY }}
+          NS_CERT_ID: ${{ secrets.NS_CERT_ID }}
+          NS_PRIVATE_KEY: ${{ secrets.NS_PRIVATE_KEY }}
+          NS_SMOKE_SUBSIDIARY: ${{ vars.NS_SMOKE_SUBSIDIARY }}
           # The write round trip is opt-in: the manual "write" input, or the
           # repository variable NS_SMOKE_WRITE=1 for nightly runs.
           NS_SMOKE_WRITE: ${{ (inputs.write || vars.NS_SMOKE_WRITE == '1') && '1' || '0' }}
           NS_SMOKE_BURST: ${{ inputs.burst && '1' || '0' }}
           NS_SMOKE_FULL_READ: ${{ inputs.full_read && '1' || '0' }}
           RECORD_TYPE: ${{ inputs.record_type || 'customer' }}
-        run: node scripts/smoke-test.mjs "$RECORD_TYPE"
+        run: |
+          case "$RECORD_TYPE" in
+            ''|*[!A-Za-z0-9_]*)
+              echo "::error::record_type must contain only letters, digits and underscores"
+              exit 1
+              ;;
+          esac
+          node scripts/smoke-test.mjs "$RECORD_TYPE"

@@ -5,10 +5,23 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # Wait a week before proposing a new release, so a compromised version is
+    # more likely to be found and pulled before it reaches this repository.
+    cooldown:
+      default-days: 7
     groups:
       dev-dependencies:
         dependency-type: development
+  # Keeps the SHA-pinned actions in .github/workflows up to date (the version
+  # comment after each SHA is updated too).
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns:
+          - '*'

@@ -9,7 +9,9 @@ security fixes.
 
 Please do not open a public issue for a security problem. Use GitHub's
 private vulnerability reporting (**Security > Report a vulnerability** on this
-repository).
+repository, or https://github.com/invoqtech/n8n-nodes-netsuite/security/advisories/new).
+This also covers problems in this repository's GitHub Actions workflows and
+release process.
 
 Include the package version, the n8n version, and steps to reproduce. We
 acknowledge reports within three working days.

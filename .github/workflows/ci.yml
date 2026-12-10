@@ -8,21 +8,27 @@ on:
 
 # Cancel in-progress runs for the same branch/PR to avoid wasting CI minutes.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-permissions:
-  contents: read
+# No default token permissions; each job asks for what it needs.
+permissions: {}
 
 jobs:
   build:
+    name: build
     runs-on: ubicloud-standard-2
+    timeout-minutes: 15
+    permissions:
+      contents: read
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: '.nvmrc'
           cache: 'npm'
@@ -48,3 +54,27 @@ jobs:
         run: |
           npm pack --dry-run 2>&1 | tee pack.txt
           if grep -q 'tsbuildinfo' pack.txt; then echo 'tsbuildinfo must not be published'; exit 1; fi
+
+  # Static analysis of the workflow files themselves (template injection,
+  # excessive permissions, unpinned actions, cache poisoning, ...).
+  zizmor:
+    name: zizmor
+    runs-on: ubicloud-standard-2
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          # The action verifies the wheel of this exact version by hash.
+          version: '1.33.1'
+          # Report as annotations instead of uploading SARIF, so the job needs
+          # no security-events: write permission.
+          advanced-security: 'false'
+          annotations: 'true'

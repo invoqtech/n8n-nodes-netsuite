@@ -1,0 +1,9 @@
+# Changes to CI/CD, release tooling and dependencies need review by the
+# maintainer. Enforced only when branch protection / a ruleset on main
+# requires review from Code Owners.
+/.github/            @avishaiasaf
+/scripts/            @avishaiasaf
+/package.json        @avishaiasaf
+/package-lock.json   @avishaiasaf
+/.nvmrc              @avishaiasaf
+/SECURITY.md         @avishaiasaf
