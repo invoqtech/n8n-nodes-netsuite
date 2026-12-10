@@ -24,22 +24,25 @@
 #        Repository owner: <your-github-username-or-org>
 #        Repository name:  <your-repo-name>
 #        Workflow name:    publish.yml
-#        Environment:      (leave blank unless you use GitHub Environments)
+#        Environment:      npm   (the publish job runs in the "npm" environment)
 #   4. Leave the NPM_TOKEN secret unset in this repository. GitHub's OIDC
 #      token is used instead — no secret ever touches your repo settings.
 #
 # Option B — npm Automation Token (fallback):
 #   1. On npmjs.com: Access Tokens → Generate New Token → Granular Access Token.
 #      Scope it to this package with "Read and write" publish permission.
-#   2. In GitHub: Settings → Secrets and variables → Actions → New secret.
-#      Name it NPM_TOKEN and paste the token value.
+#   2. In GitHub: Settings → Environments → npm → Add environment secret.
+#      Name it NPM_TOKEN and paste the token value. (A repository secret also
+#      works, but an environment secret is only given to the publish job.)
 #
 # Both options work with --provenance. Provenance is signed by GitHub's OIDC
 # infrastructure regardless of how npm authentication is handled.
 #
 # ─── TAG CONVENTION ────────────────────────────────────────────────────────────
 #
-# This workflow triggers on tags matching "*.*.*" (e.g. 0.2.0).
+# This workflow triggers on tags matching "*.*.*" (e.g. 0.2.0). The tagged
+# commit must be on main; tags on any other commit are refused before any
+# credential is used.
 # If you prefer tags with a "v" prefix (e.g. v0.2.0), change the filter to:
 #   tags: ['v*.*.*']
 #
@@ -71,30 +74,35 @@ on:
       # See "TAG CONVENTION" above if you prefer tags with a "v" prefix.
       - '*.*.*'
 
-jobs:
-  publish:
-    name: Publish to npm
-    runs-on: ubuntu-latest
+# No default token permissions; each job asks for what it needs.
+permissions: {}
 
+# Never run two publishes at once, and never cancel one half way.
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  # Lint, build and test without any credential: no npm token, no OIDC.
+  verify:
+    name: Verify
+    if: github.repository == 'invoqtech/n8n-nodes-netsuite'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
-      # Required to mint an OIDC token for npm provenance attestation.
-      id-token: write
-      # Scoped down from the default (write) for least-privilege publishing.
       contents: read
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: '.nvmrc'
-          registry-url: 'https://registry.npmjs.org'
-          cache: 'npm'
-
-      # Trusted Publishing (OIDC) needs npm 11.5.1 or later.
-      - name: Update npm
-        run: npm install -g npm@^11.5.1 && npm --version
+          # No dependency cache in the release workflow (cache poisoning).
+          package-manager-cache: false
 
       - name: Install dependencies
         run: 'npm ci --ignore-scripts'
@@ -116,6 +124,72 @@ jobs:
       - name: Test
         run: 'npm test'
 
+  publish:
+    name: Publish to npm
+    needs: verify
+    if: github.repository == 'invoqtech/n8n-nodes-netsuite'
+    # Must stay on a GitHub-hosted runner: npm provenance requires one.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Lets the owner attach required reviewers / tag restrictions and keep
+    # NPM_TOKEN on the environment instead of the repository.
+    environment: npm
+
+    permissions:
+      # Required to mint an OIDC token for npm provenance attestation.
+      id-token: write # OIDC token for npm provenance / trusted publishing
+      # Scoped down from the default (write) for least-privilege publishing.
+      contents: read # checkout only
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history, so the next step can check the tag against main.
+          fetch-depth: 0
+
+      # Refuse tags that do not point at a commit on main, before any
+      # dependency is installed or any credential is used.
+      - name: Check tagged commit is on main
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/*) ;;
+            *) echo "::error::Not a tag push"; exit 1 ;;
+          esac
+          git fetch --no-tags --quiet origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "::error::Tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main"
+            exit 1
+          fi
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+            echo "::error::Checked-out commit does not match the tagged commit"
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: '.nvmrc'
+          registry-url: 'https://registry.npmjs.org'
+          # No dependency cache in the release workflow (cache poisoning).
+          package-manager-cache: false
+
+      # Trusted Publishing (OIDC) needs npm 11.5.1 or later. Exact version, so
+      # a new npm release cannot change what runs in this job.
+      - name: Update npm
+        run: npm install -g npm@11.21.3 && npm --version
+
+      - name: Install dependencies
+        run: 'npm ci --ignore-scripts'
+
+      - name: Check tag matches package.json version
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF_NAME" != "$version" ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $version"
+            exit 1
+          fi
+
       - name: Skip if this version is already on npm
         id: published
         run: |
@@ -134,7 +208,7 @@ jobs:
         # `n8n-node release` lints and builds again, then runs npm publish.
         #
         # Option A (OIDC): leave NPM_TOKEN unset — npm uses the OIDC exchange.
-        # Option B (token): set NPM_TOKEN in repo secrets.
+        # Option B (token): set NPM_TOKEN on the "npm" environment.
         run: |
           if [ -n "$NPM_TOKEN" ]; then
             npm config set //registry.npmjs.org/:_authToken "$NPM_TOKEN"
