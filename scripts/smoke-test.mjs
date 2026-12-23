@@ -68,7 +68,12 @@ const failureLine = (e) => {
 	if (process.env.NS_SMOKE_VERBOSE === '1') {
 		return e.response ? JSON.stringify(e.response.data).slice(0, 600) : e.message;
 	}
-	if (status || codes.length) return `HTTP ${status ?? '?'}${codes.length ? ` ${codes.join(',')}` : ''}`;
+	// NetSuite's detail text describes the request (the query, the parameter), not record data
+	const details = (u.extractErrorBody(e) ?? e.response?.data)?.['o:errorDetails'];
+	const detail = Array.isArray(details) ? String(details[0]?.detail ?? '').slice(0, 300) : '';
+	if (status || codes.length) {
+		return `HTTP ${status ?? '?'}${codes.length ? ` ${codes.join(',')}` : ''}${detail ? `: ${detail}` : ''}`;
+	}
 	return String(e.message).slice(0, 200);
 };
 
@@ -315,14 +320,14 @@ await step('13. Query parameters: a quote in a value cannot change the query', a
 
 await step('14. Trigger paging: continue after the last row, every row once', async () => {
 	const f = `'${u.NS_TS_FORMAT}'`;
-	const want = 2500;
+	// Offset must be a multiple of the limit, so read the third page of 1,000 and take its last row
 	const edge = await suiteql(
-		`SELECT TO_CHAR(lastmodifieddate, ${f}) AS wm FROM ${u.TRANSACTION_TABLE} ORDER BY lastmodifieddate DESC`,
-		1,
-		want,
+		`SELECT TO_CHAR(t.lastmodifieddate, ${f}) AS wm FROM ${u.TRANSACTION_TABLE} t ORDER BY t.lastmodifieddate DESC, t.id DESC`,
+		1000,
+		2000,
 	);
-	const watermark = edge.items?.[0]?.wm;
-	if (!watermark) return `fewer than ${want} transactions: not checked`;
+	const watermark = edge.items?.[edge.items.length - 1]?.wm;
+	if (!watermark || edge.items.length < 500) return 'fewer than 2,500 transactions: not checked';
 	const where = `t.lastmodifieddate >= TO_DATE('${watermark}', ${f})`;
 	const counts = async () => {
 		const r = await suiteql(
