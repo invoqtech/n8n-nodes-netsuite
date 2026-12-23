@@ -608,7 +608,12 @@ if (process.env.NS_SMOKE_WRITE === '1') {
 	await explore('C1. Node Certificate > Get Many (item 13: field names)', async () => {
 		const list = await runNode({ resource: 'certificate', operation: 'getAll' });
 		const keys = [...new Set(list.flatMap((c) => Object.keys(c)))].sort();
-		return `${list.length} certificate(s); field names: ${keys.join(', ') || '(none)'}`;
+		// The shape of the expiry value with every digit and letter masked, to check the date parser
+		const shape = String(list[0]?.valid_until ?? '').replace(/\d/g, '9').replace(/[A-Za-z]/g, 'a');
+		const mine = u.getHeader ? list.some((c) => String(c.certificate_id) === String(credentials.certificateId)) : false;
+		const { findCertificateExpiry } = require('../dist/nodes/NetSuite/certificates.js');
+		const expiry = findCertificateExpiry(list, String(credentials.certificateId));
+		return `${list.length} certificate(s); field names: ${keys.join(', ') || '(none)'}; valid_until shape "${shape}"; the credential's certificate is ${mine ? '' : 'not '}in the list; its expiry was ${expiry ? '' : 'not '}read`;
 	});
 
 	const tx = [];
@@ -630,7 +635,8 @@ if (process.env.NS_SMOKE_WRITE === '1') {
 			if (!line) throw new Error(`sales order ${so.id} has no item line`);
 			return { entity: String(so.entity), item: String(line.item) };
 		});
-		const line = (quantity) => ({ item: { id: tpl.item }, quantity });
+		// A rate, because an item without a price needs an amount
+		const line = (quantity) => ({ item: { id: tpl.item }, quantity, rate: 1 });
 		const id =
 			tpl &&
 			(await explore('T2. Node Create sales order with two lines', async () => {

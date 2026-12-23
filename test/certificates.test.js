@@ -63,7 +63,7 @@ test('upload finds the id in body or Location, and fails precisely otherwise', a
 	assert.equal(await up({ statusCode: 200, headers: {}, body: '{"id":"N2"}' }), 'N2');
 	assert.equal(await up({ statusCode: 200, headers: {}, body: { kid: 'N3' } }), 'N3');
 	assert.equal(await up({ statusCode: 204, headers: { Location: `${CERTS}/N4` }, body: '' }), 'N4');
-	await assert.rejects(() => up({ statusCode: 200, headers: {}, body: { ok: true } }), /returned no certificate ID: looked for certificateId, id, kid in the body and for a Location header/);
+	await assert.rejects(() => up({ statusCode: 200, headers: {}, body: { ok: true } }), /returned no certificate ID: looked for certificate_id, certificateId, id in the body and for a Location header/);
 });
 
 test('revoke posts to /{id}/revoke', async () => {
@@ -303,4 +303,14 @@ test('Certificate resource lists, and refuses to revoke the certificate in use',
 	const [res] = await new NetSuite().execute.call(ok);
 	assert.equal(ok.calls[0].url, `${CERTS}/b/revoke`);
 	assert.deepEqual(res[0].json, { success: true, certificateId: 'b' });
+});
+
+test("NetSuite's own field names: certificate_id and valid_until", () => {
+	const list = [
+		{ certificate_id: 'abc', valid_until: '2027-01-01T00:00:00Z', revoked: false, role: 3, entity: 5 },
+		{ certificate_id: 'def', valid_until: '2028-06-01T00:00:00Z', revoked: false },
+	];
+	assert.equal(c.certificateIdOf(list[0]), 'abc');
+	assert.equal(c.findCertificateExpiry(list, 'def').getUTCFullYear(), 2028);
+	assert.equal(c.findCertificateExpiry(list, 'abc').toISOString(), '2027-01-01T00:00:00.000Z');
 });

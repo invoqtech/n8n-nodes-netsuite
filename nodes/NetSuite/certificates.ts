@@ -241,8 +241,10 @@ export function parseCertificateList(response: unknown): IDataObject[] {
 	return [];
 }
 
-const ID_KEYS = ['certificateId', 'id', 'kid', 'certificateID', 'certId'];
+// NetSuite's list uses certificate_id and valid_until (seen in a sandbox, 2026-12-23)
+const ID_KEYS = ['certificate_id', 'certificateId', 'id', 'kid', 'certificateID', 'certId'];
 const EXPIRY_KEYS = [
+	'valid_until',
 	'validUntil',
 	'validTo',
 	'endDate',
@@ -251,7 +253,6 @@ const EXPIRY_KEYS = [
 	'expiresAt',
 	'expires',
 	'notAfter',
-	'valid_until',
 	'end_date',
 ];
 
