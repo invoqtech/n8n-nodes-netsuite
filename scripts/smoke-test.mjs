@@ -560,6 +560,31 @@ if (process.env.NS_SMOKE_WRITE === '1') {
 				},
 				{ exit: false },
 			);
+			await step(
+				`W6b. Settle time for deletions: the deletion made now is 0 to 180 s old on the ${u.NS_NOW} clock`,
+				async () => {
+					const c = u.DELETED_RECORD_COLUMNS;
+					const f = `'${u.NS_TS_FORMAT}'`;
+					const n = async (cond) =>
+						Number(
+							(await suiteql(`SELECT COUNT(*) AS n FROM ${u.DELETED_RECORD_TABLE} t WHERE t.${c.recordId} = ${Number(id)} AND ${u.buildDeletedTypeFilter('customer')} AND ${cond}`, 1))
+								.items?.[0]?.n,
+						);
+					const shown = (
+						await suiteql(
+							`SELECT TO_CHAR(t.${c.deletedDate}, ${f}) AS d, TO_CHAR(${u.NS_NOW}, ${f}) AS now FROM ${u.DELETED_RECORD_TABLE} t WHERE t.${c.recordId} = ${Number(id)} AND ${u.buildDeletedTypeFilter('customer')}`,
+							1,
+						)
+					).items?.[0];
+					const after = await n(`t.${c.deletedDate} > ${u.NS_NOW}`);
+					const recent = await n(`t.${c.deletedDate} > ${u.NS_NOW} - 180/86400`);
+					if (after !== 0 || recent !== 1) {
+						throw new Error(`different clock: deleted ${shown?.d}, now ${shown?.now}; after now ${after}, within 3 minutes ${recent}`);
+					}
+					return `deleted ${shown?.d}, now ${shown?.now}: same clock`;
+				},
+				{ exit: false },
+			);
 		} catch {
 			process.exitCode = 1;
 		}
