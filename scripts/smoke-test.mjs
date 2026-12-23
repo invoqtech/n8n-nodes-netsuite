@@ -561,27 +561,37 @@ if (process.env.NS_SMOKE_WRITE === '1') {
 				{ exit: false },
 			);
 			await step(
-				`W6b. Settle time for deletions: the deletion made now is 0 to 180 s old on the ${u.NS_NOW} clock`,
+				`W6b. Settle time for deletions: the deletion made now is 0 to 180 s old on the ${u.NS_DELETED_NOW} clock`,
 				async () => {
 					const c = u.DELETED_RECORD_COLUMNS;
 					const f = `'${u.NS_TS_FORMAT}'`;
+					const mine = `t.${c.recordId} = ${Number(id)} AND ${u.buildDeletedTypeFilter('customer')}`;
 					const n = async (cond) =>
-						Number(
-							(await suiteql(`SELECT COUNT(*) AS n FROM ${u.DELETED_RECORD_TABLE} t WHERE t.${c.recordId} = ${Number(id)} AND ${u.buildDeletedTypeFilter('customer')} AND ${cond}`, 1))
-								.items?.[0]?.n,
-						);
+						Number((await suiteql(`SELECT COUNT(*) AS n FROM ${u.DELETED_RECORD_TABLE} t WHERE ${mine} AND ${cond}`, 1)).items?.[0]?.n);
 					const shown = (
 						await suiteql(
-							`SELECT TO_CHAR(t.${c.deletedDate}, ${f}) AS d, TO_CHAR(${u.NS_NOW}, ${f}) AS now FROM ${u.DELETED_RECORD_TABLE} t WHERE t.${c.recordId} = ${Number(id)} AND ${u.buildDeletedTypeFilter('customer')}`,
+							`SELECT TO_CHAR(t.${c.deletedDate}, ${f}) AS d, TO_CHAR(${u.NS_DELETED_NOW}, ${f}) AS now FROM ${u.DELETED_RECORD_TABLE} t WHERE ${mine}`,
 							1,
 						)
 					).items?.[0];
-					const after = await n(`t.${c.deletedDate} > ${u.NS_NOW}`);
-					const recent = await n(`t.${c.deletedDate} > ${u.NS_NOW} - 180/86400`);
+					// Measured in this sandbox: deleteddate is 8 hours from CURRENT_DATE and equal to SYSDATE.
+					const after = await n(`t.${c.deletedDate} > ${u.NS_DELETED_NOW}`);
+					const recent = await n(`t.${c.deletedDate} > ${u.NS_DELETED_NOW} - 180/86400`);
 					if (after !== 0 || recent !== 1) {
 						throw new Error(`different clock: deleted ${shown?.d}, now ${shown?.now}; after now ${after}, within 3 minutes ${recent}`);
 					}
-					return `deleted ${shown?.d}, now ${shown?.now}: same clock`;
+					const query = (settleSeconds) =>
+						u.buildDeletedRecordQuery({
+							recordType: 'customer',
+							fields: `t.${c.recordId}`,
+							additionalFilters: `t.${c.recordId} = ${Number(id)}`,
+							watermark: u.EPOCH_WATERMARK,
+							settleSeconds,
+						});
+					const held = (await suiteql(query(3600), 5)).items || [];
+					const seen = (await suiteql(query(0), 5)).items || [];
+					if (held.length !== 0 || seen.length !== 1) throw new Error(`settle 3600 s returned ${held.length} row(s), settle 0 returned ${seen.length}`);
+					return `deleted ${shown?.d}, now ${shown?.now}: same clock; the deleted-record query holds the row back with a long settle time and returns it with none`;
 				},
 				{ exit: false },
 			);
