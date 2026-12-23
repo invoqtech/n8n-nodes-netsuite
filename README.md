@@ -14,6 +14,7 @@ Oracle NetSuite for n8n, maintained by **[InvoQ Technologies](https://invoqtech.
 
 ## Contents
 
+- [What's new in 1.2.0](#whats-new-in-120)
 - [What's new in 1.1.0](#whats-new-in-110)
 - [Installation](#installation)
 - [NetSuite setup](#netsuite-setup)
@@ -28,6 +29,13 @@ Oracle NetSuite for n8n, maintained by **[InvoQ Technologies](https://invoqtech.
 
 ---
 
+## What's new in 1.2.0
+
+- **Trigger no longer skips records.** A record edited or deleted while a poll read its pages could make the trigger skip another record for good. Update if you use the trigger.
+- **Record Updated (v2)** no longer reports brand-new records: the modified time must be more than 5 seconds after the created time (option **Ignore Edits Within (Seconds)**).
+- **SuiteQL Query Parameters (v2):** `?` placeholders with values written as safe literals.
+- Checked in a sandbox: Transform, Replace Sublists, the certificate list.
+
 ## What's new in 1.1.0
 
 Both nodes now have a **version 2**. New nodes are created as version 2; nodes already in your workflows stay on version 1 and behave as before. To move a node to version 2, add a new NetSuite node and copy the parameters over.
@@ -41,7 +49,7 @@ Both nodes now have a **version 2**. New nodes are created as version 2; nodes a
 | SuiteQL result over 100,000 rows | Silently stops at 100,000 (now with a warning) | Error, or read it all with **Page By Column** |
 | SuiteQL rows | Include `links` | `links` removed; optional **Convert Types** |
 | Restlet Script / Deploy ID | Numbers | Text: `customscript_…` / `customdeploy_…` or numbers |
-| Trigger "Record Updated" | Missed records created after one poll and edited before the next | Any record modified after it was created |
+| Trigger "Record Updated" | Missed records created after one poll and edited before the next | Any record modified more than 5 seconds after it was created (1.2.0) |
 | Trigger on transactions (salesOrder, invoice, …) | Queried a table named after the REST record, which SuiteQL does not have | Queries `transaction` with the right type code |
 | Trigger output | `_triggerMeta` on every item | Only on the manual-test placeholder |
 

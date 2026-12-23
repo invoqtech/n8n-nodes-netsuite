@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [1.2.0] - 2026-12-23
 
 ### Fixed
 - **Trigger could skip a record that was never delivered later** — the trigger read its pages by offset. A record edited or deleted while the pages were read moved the rows behind it, so one row was skipped, and the watermark then passed it. Pages now continue after the last row read (timestamp, then internal ID). Applies to both node versions; the output is the same.
