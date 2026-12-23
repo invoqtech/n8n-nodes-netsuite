@@ -28,14 +28,14 @@ const pollParams = (over = {}) => ({ recordType: 'customer', event: 'createdOrUp
 // --- 0.1 / 0.2 ---------------------------------------------------------------
 
 test('0.1 trigger query leaves rows newer than "NetSuite now minus settle time" for the next poll', () => {
-	assert.match(triggerQuery({ settleSeconds: 30 }), /t\.lastmodifieddate >= TO_DATE\([^)]+\) AND t\.lastmodifieddate <= SYSDATE - 30\/86400 ORDER BY/);
-	assert.doesNotMatch(triggerQuery({ settleSeconds: 0 }), /SYSDATE/);
-	assert.doesNotMatch(triggerQuery({}), /SYSDATE/);
+	assert.match(triggerQuery({ settleSeconds: 30 }), /t\.lastmodifieddate >= TO_DATE\([^)]+\) AND t\.lastmodifieddate <= CURRENT_DATE - 30\/86400 ORDER BY/);
+	assert.doesNotMatch(triggerQuery({ settleSeconds: 0 }), /CURRENT_DATE/);
+	assert.doesNotMatch(triggerQuery({}), /CURRENT_DATE/);
 	// Also with a cursor (page 2 and later) and for deletions
-	assert.match(triggerQuery({ settleSeconds: 45, after: { watermark: '2026-12-01 10:00:05', id: '7' } }), /AND t\.lastmodifieddate <= SYSDATE - 45\/86400/);
+	assert.match(triggerQuery({ settleSeconds: 45, after: { watermark: '2026-12-01 10:00:05', id: '7' } }), /AND t\.lastmodifieddate <= CURRENT_DATE - 45\/86400/);
 	assert.match(
 		u.buildDeletedRecordQuery({ recordType: 'customer', fields: '*', additionalFilters: '', watermark: '2026-12-01 10:00:00', settleSeconds: 30 }),
-		/t\.deleteddate <= SYSDATE - 30\/86400/,
+		/t\.deleteddate <= CURRENT_DATE - 30\/86400/,
 	);
 });
 
@@ -43,15 +43,15 @@ test('0.1 a scheduled v2 poll uses the settle time (default 30 s, option overrid
 	const state = () => ({ trigger: { watermark: '2026-12-01 10:00:00', boundaryIds: [] } });
 	const one = [{ items: [], hasMore: false }];
 	let r = await poll({ params: pollParams(), staticData: state(), responses: one });
-	assert.match(r.calls[0].body.q, /<= SYSDATE - 30\/86400/);
+	assert.match(r.calls[0].body.q, /<= CURRENT_DATE - 30\/86400/);
 	r = await poll({ params: pollParams({ options: { settleSeconds: 120 } }), staticData: state(), responses: one });
-	assert.match(r.calls[0].body.q, /<= SYSDATE - 120\/86400/);
+	assert.match(r.calls[0].body.q, /<= CURRENT_DATE - 120\/86400/);
 	r = await poll({ params: pollParams({ options: { settleSeconds: 0 } }), staticData: state(), responses: one });
-	assert.doesNotMatch(r.calls[0].body.q, /SYSDATE/);
+	assert.doesNotMatch(r.calls[0].body.q, /CURRENT_DATE/);
 	r = await poll({ params: pollParams(), staticData: state(), responses: one, mode: 'manual' });
-	assert.doesNotMatch(r.calls[0].body.q, /SYSDATE/);
+	assert.doesNotMatch(r.calls[0].body.q, /CURRENT_DATE/);
 	r = await poll({ params: pollParams(), staticData: state(), responses: one, typeVersion: 1 });
-	assert.doesNotMatch(r.calls[0].body.q, /SYSDATE/);
+	assert.doesNotMatch(r.calls[0].body.q, /CURRENT_DATE/);
 });
 
 test('0.1 simulation: a record that commits late is delivered, not lost', () => {

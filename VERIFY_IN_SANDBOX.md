@@ -257,25 +257,27 @@ Certificate ID, and switches rotation off. Workflows keep running, Certificate
 > Get Many shows a "rolled back" status, and one unused certificate is left in
 NetSuite to revoke by hand.
 
-## 15. Trigger settle time uses SYSDATE (1.2.1)
+## 15. Trigger settle time uses CURRENT_DATE (1.2.1)
 
-**Assumption.** `SYSDATE` in SuiteQL is on the same clock as `lastmodifieddate`,
-`datecreated` and `deleteddate`, so `t.lastmodifieddate <= SYSDATE - 30/86400`
-holds back only the records of the last 30 seconds. If the clocks differed by a
-time zone, records would be delayed by hours (never lost) or the limit would
-have no effect.
+**Confirmed 2026-12-23 (sandbox).** SuiteQL compares date columns in the time
+zone of the session (the integration user). `CURRENT_DATE`, `CURRENT_TIMESTAMP`
+and `LOCALTIMESTAMP` are on that clock: a record made a moment before was not
+after them and was within 2 minutes of them. `SYSDATE` is not: it showed a time
+8 hours earlier, and the new record compared as "after SYSDATE". A settle limit
+with `SYSDATE` would have held every record back for 8 hours.
 
-**Check.** Smoke test step 15 (no record has a timestamp after SYSDATE; the
-query is accepted) and step W1c (a record made now is 0 to 120 seconds old on
-the SYSDATE clock).
+The trigger uses `t.<date field> <= CURRENT_DATE - <seconds>/86400`.
 
-**Status.** Open until the first sandbox run of 1.2.1.
+**Check.** Smoke test step 15 (no record is after CURRENT_DATE) and step W1c
+(a record made now is 0 to 120 seconds old on that clock; the trigger query
+holds it back with a long settle time and returns it with none). Both run in
+each sandbox run with writes.
 
 ## 16. Create with External ID: existence check (1.2.1)
 
 **Assumption.** `GET /record/v1/{type}/eid:{value}?fields=id` returns 404 for an
 external ID that does not exist and the internal ID for one that does.
 
-**Check.** Smoke test steps 16, W1c and N5b.
-
-**Status.** Open until the first sandbox run of 1.2.1.
+**Confirmed 2026-12-23 (sandbox).** Smoke test steps 16 (404), W1c (internal
+ID) and N5b (the node creates once, refuses the second Create, and the record
+is not changed).

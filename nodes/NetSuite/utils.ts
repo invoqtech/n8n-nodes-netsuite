@@ -116,15 +116,23 @@ export function usableTriggerState(state: TriggerState | undefined, key: string)
 export const DEFAULT_SETTLE_SECONDS = 30;
 
 /**
- * Upper limit of a poll: rows newer than "NetSuite now minus settle time" wait
+ * Upper limit of a poll: rows newer than "now minus settle time" wait
  * for the next poll. NetSuite stamps a record when the save starts and makes
  * it visible when the save commits, which can be seconds later (scripts,
  * workflows, imports). Without the limit a poll can move the watermark past a
  * record that is not visible yet, and that record is then never delivered.
  */
+/**
+ * "Now" on the clock of the record timestamps. SuiteQL compares date columns
+ * in the time zone of the session (the integration user), and CURRENT_DATE is
+ * in that zone. SYSDATE is the database server's zone: in a sandbox it was 8
+ * hours behind the records, which would have held every record back 8 hours.
+ */
+export const NS_NOW = 'CURRENT_DATE';
+
 function settleLimit(column: string, settleSeconds: number | undefined): string {
 	const seconds = Math.max(0, Math.floor(Number(settleSeconds ?? 0) || 0));
-	return seconds > 0 ? ` AND ${column} <= SYSDATE - ${seconds}/86400` : '';
+	return seconds > 0 ? ` AND ${column} <= ${NS_NOW} - ${seconds}/86400` : '';
 }
 
 /**
