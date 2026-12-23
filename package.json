@@ -1,6 +1,6 @@
 {
 	"name": "@invoqtech/n8n-nodes-netsuite",
-	"version": "1.1.0",
+	"version": "1.2.0",
 	"description": "Oracle NetSuite for n8n by InvoQ Technologies - REST records, SuiteQL, RESTlets and polling triggers with unattended OAuth 2.0 Client Credentials (certificate / M2M) authentication",
 	"license": "MIT",
 	"author": {
