@@ -41,10 +41,10 @@ assumption.
 | 7b | Trigger paging | Offline: pages continue after the last row (timestamp, ID), so an edit or a delete during the read cannot skip a row. Live: smoke step 14 reads about 2,500 `transaction` rows in pages of 1,000 and compares with NetSuite's count |
 | 7c | SuiteQL query parameters | Live: smoke step 13 sends injection text as a parameter and expects 0 rows |
 | 9 | Transform | Open |
-| 10 | Sublist replace options | Open |
+| 10 | Sublist replace options | Confirmed through the node on a sales order: an update with one line and no option added it (3 lines); with Replace Sublists `item` the order had 1 line ([run 51326328014](https://github.com/invoqtech/n8n-nodes-netsuite/actions/runs/51326328014)). Replace Selected Fields not run |
 | 11 | Concurrency errors and Retry-After | Confirmed: HTTP 429 with `o:errorCode` `CONCURRENCY_LIMIT_EXCEEDED` and `Retry-After: 60`; the node retries it. 2 of 25 parallel SuiteQL calls were rejected; with Max Concurrent Requests 3 none of the same 25 was |
 | 12 | Restlet string IDs | Open (needs a deployed Restlet) |
-| 13 | Certificate API | Partly: the list works with the client-credentials token and returns `algorithm`, `application`, `certificate_id`, `created`, `entity`, `revoked`, `role`, `valid_from`, `valid_until` ([run 51325536411](https://github.com/invoqtech/n8n-nodes-netsuite/actions/runs/51325536411)). The code did not read `certificate_id` before 2026-12-23. Upload and revoke not run |
+| 13 | Certificate API | Partly: the list works with the client-credentials token and returns `algorithm`, `application`, `certificate_id`, `created`, `entity`, `revoked`, `role`, `valid_from`, `valid_until` ([run 51325536411](https://github.com/invoqtech/n8n-nodes-netsuite/actions/runs/51325536411)). The code did not read `certificate_id` before 2026-12-23. The date parser read the expiry of the credential's certificate (`valid_until` is a date without a time). Upload and revoke not run |
 | 14 | preAuthentication persistence | Open |
 
 Also confirmed: a GET for a missing record returns HTTP 404 with
