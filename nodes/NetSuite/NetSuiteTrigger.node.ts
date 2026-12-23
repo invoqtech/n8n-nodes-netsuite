@@ -17,6 +17,7 @@ import {
 	collectTriggerRows,
 	concurrencyLimitFor,
 	DEFAULT_MAX_RETRIES,
+	DEFAULT_UPDATED_GRACE_SECONDS,
 	EPOCH_WATERMARK,
 	netSuiteRequest,
 	parseNetSuiteError,
@@ -220,6 +221,15 @@ export class NetSuiteTrigger implements INodeType {
 							'The SuiteQL column holding the last modified date. Leave empty to use lastmodifieddate.',
 					},
 					{
+						displayName: 'Ignore Edits Within (Seconds)',
+						name: 'updatedGraceSeconds',
+						type: 'number',
+						default: DEFAULT_UPDATED_GRACE_SECONDS,
+						typeOptions: { minValue: 0, maxValue: 3600 },
+						description:
+							'For Record Updated: a record counts as updated only when its modified time is more than this many seconds after its created time. NetSuite can save a new record with a modified time a second or more after the created time, so 0 also reports new records as updated.',
+					},
+					{
 						displayName: 'Manual Test Lookback (Hours)',
 						name: 'lookbackHours',
 						type: 'number',
@@ -338,6 +348,9 @@ export class NetSuiteTrigger implements INodeType {
 							additionalFilters,
 							watermark: from,
 							after,
+							updatedGraceSeconds: isV2
+								? ((options.updatedGraceSeconds as number | undefined) ?? DEFAULT_UPDATED_GRACE_SECONDS)
+								: 0,
 						});
 			query = buildQuery();
 			this.logger.debug(`NetSuite Trigger polling: ${query}`);

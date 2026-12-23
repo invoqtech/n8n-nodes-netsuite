@@ -105,7 +105,7 @@ test('v2 updated event: modified since the watermark and after creation, wheneve
 	const q = buildTriggerQuery({ ...base, event: 'updated', typeVersion: 2 });
 	assert.match(
 		q,
-		/WHERE t\.lastmodifieddate >= TO_DATE\('2026-10-17 09:00:00', 'YYYY-MM-DD HH24:MI:SS'\) AND t\.lastmodifieddate > t\.datecreated ORDER BY/,
+		/WHERE t\.lastmodifieddate >= TO_DATE\('2026-10-17 09:00:00', 'YYYY-MM-DD HH24:MI:SS'\) AND t\.lastmodifieddate > t\.datecreated \+ 5\/86400 ORDER BY/,
 	);
 	assert.doesNotMatch(q, /datecreated </, 'no longer excludes records created after the watermark');
 });
