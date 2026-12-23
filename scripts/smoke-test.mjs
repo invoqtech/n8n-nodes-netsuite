@@ -465,19 +465,32 @@ if (process.env.NS_SMOKE_WRITE === '1') {
 			{ exit: false },
 		);
 		await step(
-			'W1c. Settle time: a record made now is not older than 2 minutes on the SYSDATE clock',
+			'W1c. Settle time: which "now" is on the same clock as a record made now',
 			async () => {
-				const r = await suiteql(
-					`SELECT ROUND((SYSDATE - lastmodifieddate) * 86400) AS age FROM customer WHERE id = ${Number(id)}`,
-					1,
-				);
-				const age = Number(r.items?.[0]?.age);
-				if (!Number.isFinite(age)) throw new Error('age not returned');
-				// Older: SYSDATE is ahead of the record clock and the settle time has no effect. Negative: records would wait.
-				if (age < -2 || age > 120) throw new Error(`the new record is ${age} s old on the SYSDATE clock`);
+				const f = `'${u.NS_TS_FORMAT}'`;
+				const one = async (q) => (await suiteql(q, 1)).items?.[0] ?? {};
+				const shown = (await one(`SELECT TO_CHAR(lastmodifieddate, ${f}) AS v FROM customer WHERE id = ${Number(id)}`)).v;
+				const report = [`record shows ${shown}`];
+				let sysdateOk = false;
+				for (const now of ['SYSDATE', 'CURRENT_DATE', 'CURRENT_TIMESTAMP', 'SYSTIMESTAMP', 'LOCALTIMESTAMP']) {
+					try {
+						const text = (await one(`SELECT TO_CHAR(${now}, ${f}) AS v FROM customer WHERE id = ${Number(id)}`)).v;
+						const n = async (cond) => Number((await one(`SELECT COUNT(*) AS n FROM customer WHERE id = ${Number(id)} AND ${cond}`)).n);
+						const after = await n(`lastmodifieddate > ${now}`);
+						const recent = await n(`lastmodifieddate > ${now} - 120/86400`);
+						const old = await n(`lastmodifieddate <= ${now} - 3600/86400`);
+						const same = after === 0 && recent === 1 && old === 0;
+						if (now === 'SYSDATE') sysdateOk = same;
+						report.push(`${now} shows ${text}: record after now ${after}, within 2 min ${recent}, older than 1 h ${old} => ${same ? 'SAME CLOCK' : 'DIFFERENT CLOCK'}`);
+					} catch (e) {
+						report.push(`${now}: ${failureLine(e).slice(0, 60)}`);
+					}
+				}
 				const byExternalId = await authed({ method: 'GET', url: upsertUrl, qs: { fields: 'id' } });
 				if (String(byExternalId.id) !== id) throw new Error(`GET by external ID returned id ${byExternalId.id}`);
-				return `age ${age} s; GET by external ID with fields=id returns the internal ID`;
+				report.push('GET by external ID with fields=id returns the internal ID');
+				if (!sysdateOk) throw new Error(report.join(' | '));
+				return report.join(' | ');
 			},
 			{ exit: false },
 		);
