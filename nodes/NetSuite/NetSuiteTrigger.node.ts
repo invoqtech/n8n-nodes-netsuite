@@ -17,7 +17,11 @@ import {
 	collectTriggerRows,
 	concurrencyLimitFor,
 	DEFAULT_MAX_RETRIES,
+	DEFAULT_SETTLE_SECONDS,
 	DEFAULT_UPDATED_GRACE_SECONDS,
+	assertIdentifier,
+	triggerStateKey,
+	usableTriggerState,
 	EPOCH_WATERMARK,
 	netSuiteRequest,
 	parseNetSuiteError,
@@ -249,6 +253,15 @@ export class NetSuiteTrigger implements INodeType {
 						description:
 							'How many times to retry a poll that NetSuite rejected for its concurrency limit (HTTP 429) or that failed with 502/503/504 or a network error. 0 disables retries.',
 					},
+					{
+						displayName: 'Settle Time (Seconds)',
+						name: 'settleSeconds',
+						type: 'number',
+						default: DEFAULT_SETTLE_SECONDS,
+						typeOptions: { minValue: 0, maxValue: 3600 },
+						description:
+							'A record is delivered only when its timestamp is at least this many seconds old. NetSuite sets the timestamp when a save starts, but the record becomes visible when the save completes, which can be seconds later. With 0, a record whose save was slow can be missed. Does not apply to manual tests.',
+					},
 				],
 			},
 		],
@@ -264,7 +277,14 @@ export class NetSuiteTrigger implements INodeType {
 		const webhookData = this.getWorkflowStaticData('node');
 		const typeVersion = this.getNode().typeVersion;
 		const isV2 = typeVersion >= 2;
-		const recordType = this.getNodeParameter('recordType', '', { extractValue: true }) as string;
+		const rawRecordType = this.getNodeParameter('recordType', '', { extractValue: true }) as string;
+		let recordType: string;
+		try {
+			// The record type becomes part of the query text
+			recordType = assertIdentifier(rawRecordType, 'Record Type');
+		} catch (error) {
+			throw new NodeOperationError(this.getNode(), (error as Error).message);
+		}
 		const event = this.getNodeParameter('event') as string;
 		const returnFields = this.getNodeParameter('returnFields', '*') as string;
 		const options = this.getNodeParameter('options', {}) as IDataObject;
@@ -311,8 +331,16 @@ export class NetSuiteTrigger implements INodeType {
 			// Baseline: the newest timestamp NetSuite already holds for this record type.
 			// Taken from NetSuite itself so the n8n server's clock and time zone never matter.
 			// State saved by versions before 1.0.0 (lastTimeChecked) is replaced, not replayed.
-			let state = webhookData.trigger as TriggerState | undefined;
-			if (!state || !state.watermark) {
+			// State of another record type, event or date field is not used: new baseline.
+			const stateKey = triggerStateKey({
+				table: isDeletedEvent ? `deleted:${recordType}` : source.table,
+				typeCode: source.typeCode,
+				event,
+				watermarkField: isDeletedEvent ? 'deleteddate' : watermarkField,
+			});
+			let state = usableTriggerState(webhookData.trigger as TriggerState | undefined, stateKey);
+			if (state) state = { ...state, key: stateKey };
+			if (!state) {
 				query = isDeletedEvent
 					? buildDeletedBaselineQuery(recordType)
 					: buildBaselineQuery(source.table, watermarkField, source.typeCode);
@@ -320,14 +348,17 @@ export class NetSuiteTrigger implements INodeType {
 				const items = (res.items as IDataObject[]) || [];
 				const latest = (items[0]?.[WM_COLUMN] as string) || EPOCH_WATERMARK;
 				if (!isManualRun) {
-					webhookData.trigger = { watermark: latest, boundaryIds: [] } as TriggerState;
+					webhookData.trigger = { watermark: latest, boundaryIds: [], key: stateKey } as TriggerState;
 					delete webhookData.lastTimeChecked;
 					return null;
 				}
-				state = { watermark: shiftTimestamp(latest, -lookbackHours), boundaryIds: [] };
+				state = { watermark: shiftTimestamp(latest, -lookbackHours), boundaryIds: [], key: stateKey };
 			}
 
 			const from = state.watermark;
+			// Manual tests read to the newest row, so a record made a moment ago shows at once
+			const settleSeconds =
+				isV2 && !isManualRun ? ((options.settleSeconds as number | undefined) ?? DEFAULT_SETTLE_SECONDS) : 0;
 			const buildQuery = (after?: TriggerCursor) =>
 				isDeletedEvent
 					? buildDeletedRecordQuery({
@@ -336,6 +367,7 @@ export class NetSuiteTrigger implements INodeType {
 							additionalFilters,
 							watermark: from,
 							after,
+							settleSeconds,
 						})
 					: buildTriggerQuery({
 							recordType: source.table,
@@ -348,6 +380,7 @@ export class NetSuiteTrigger implements INodeType {
 							additionalFilters,
 							watermark: from,
 							after,
+							settleSeconds,
 							updatedGraceSeconds: isV2
 								? ((options.updatedGraceSeconds as number | undefined) ?? DEFAULT_UPDATED_GRACE_SECONDS)
 								: 0,

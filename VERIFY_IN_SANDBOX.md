@@ -256,3 +256,26 @@ certificate; the second cannot get a token with it, falls back to the previous
 Certificate ID, and switches rotation off. Workflows keep running, Certificate
 > Get Many shows a "rolled back" status, and one unused certificate is left in
 NetSuite to revoke by hand.
+
+## 15. Trigger settle time uses SYSDATE (1.2.1)
+
+**Assumption.** `SYSDATE` in SuiteQL is on the same clock as `lastmodifieddate`,
+`datecreated` and `deleteddate`, so `t.lastmodifieddate <= SYSDATE - 30/86400`
+holds back only the records of the last 30 seconds. If the clocks differed by a
+time zone, records would be delayed by hours (never lost) or the limit would
+have no effect.
+
+**Check.** Smoke test step 15 (no record has a timestamp after SYSDATE; the
+query is accepted) and step W1c (a record made now is 0 to 120 seconds old on
+the SYSDATE clock).
+
+**Status.** Open until the first sandbox run of 1.2.1.
+
+## 16. Create with External ID: existence check (1.2.1)
+
+**Assumption.** `GET /record/v1/{type}/eid:{value}?fields=id` returns 404 for an
+external ID that does not exist and the internal ID for one that does.
+
+**Check.** Smoke test steps 16, W1c and N5b.
+
+**Status.** Open until the first sandbox run of 1.2.1.

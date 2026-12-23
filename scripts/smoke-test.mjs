@@ -366,6 +366,46 @@ await step('14. Trigger paging: continue after the last row, every row once', as
 	return `${rows.length} rows in ${pages} pages, all unique, equal to NetSuite's count; ${before.seconds} different seconds, so page limits fall inside equal timestamps`;
 });
 
+await step('15. Trigger settle time: SYSDATE works and is on the same clock as the record timestamps', async () => {
+	const f = `'${u.NS_TS_FORMAT}'`;
+	const clock = (
+		await suiteql(
+			`SELECT TO_CHAR(SYSDATE, ${f}) AS now, TO_CHAR(MAX(lastmodifieddate), ${f}) AS newest, ` +
+				`SUM(CASE WHEN lastmodifieddate > SYSDATE THEN 1 ELSE 0 END) AS ahead FROM customer`,
+			1,
+			0,
+		)
+	).items?.[0];
+	if (!clock?.now) throw new Error('SYSDATE returned nothing');
+	// A record stamped after SYSDATE means the two clocks differ: the settle limit would delay records
+	if (Number(clock.ahead) > 0) throw new Error(`${clock.ahead} record(s) have a timestamp after SYSDATE (${clock.now}); newest ${clock.newest}`);
+	const q = u.buildTriggerQuery({
+		recordType: 'customer',
+		event: 'createdOrUpdated',
+		typeVersion: 2,
+		fields: 't.id',
+		dateCreatedField: u.DEFAULT_CREATED_FIELD,
+		dateModifiedField: u.DEFAULT_MODIFIED_FIELD,
+		additionalFilters: 't.id > 0 OR t.id < 0',
+		watermark: u.shiftTimestamp(clock.newest, -24),
+		settleSeconds: u.DEFAULT_SETTLE_SECONDS,
+	});
+	const rows = (await suiteql(q, 5, 0)).items || [];
+	return `SYSDATE ${clock.now}, newest record ${clock.newest}, none after SYSDATE; query with settle limit and a filter in parentheses accepted (${rows.length} row(s))`;
+});
+
+await step('16. Create check: GET of an external ID that does not exist is a 404', async () => {
+	const url = `${base}/record/v1/${u.buildUpsertPath('customer', `n8n-smoke-missing-${Date.now()}`, 2)}`;
+	try {
+		await authed({ method: 'GET', url, qs: { fields: 'id' } });
+	} catch (e) {
+		const status = u.extractStatusCode(e) ?? e.response?.status;
+		if (status === 404) return 'HTTP 404: Create with External ID can tell "new" from "exists"';
+		throw e;
+	}
+	throw new Error('NetSuite returned a record for an external ID that does not exist');
+});
+
 if (process.env.NS_SMOKE_WRITE === '1') {
 	const externalId = `n8n-smoke-${Date.now()}`;
 	const recordBase = `${base}/record/v1/customer`;
@@ -421,6 +461,23 @@ if (process.env.NS_SMOKE_WRITE === '1') {
 				const hits = (await suiteql(updatedQuery(id), 5)).items || [];
 				if (hits.length) throw new Error(`created ${i.c}, modified ${i.m}: the trigger would report the new record as updated`);
 				return `created ${i.c}, modified ${i.m}; with the ${u.DEFAULT_UPDATED_GRACE_SECONDS}-second margin the new record is not "updated"`;
+			},
+			{ exit: false },
+		);
+		await step(
+			'W1c. Settle time: a record made now is not older than 2 minutes on the SYSDATE clock',
+			async () => {
+				const r = await suiteql(
+					`SELECT ROUND((SYSDATE - lastmodifieddate) * 86400) AS age FROM customer WHERE id = ${Number(id)}`,
+					1,
+				);
+				const age = Number(r.items?.[0]?.age);
+				if (!Number.isFinite(age)) throw new Error('age not returned');
+				// Older: SYSDATE is ahead of the record clock and the settle time has no effect. Negative: records would wait.
+				if (age < -2 || age > 120) throw new Error(`the new record is ${age} s old on the SYSDATE clock`);
+				const byExternalId = await authed({ method: 'GET', url: upsertUrl, qs: { fields: 'id' } });
+				if (String(byExternalId.id) !== id) throw new Error(`GET by external ID returned id ${byExternalId.id}`);
+				return `age ${age} s; GET by external ID with fields=id returns the internal ID`;
 			},
 			{ exit: false },
 		);
@@ -576,6 +633,22 @@ if (process.env.NS_SMOKE_WRITE === '1') {
 			if (!a?.id || String(a.id) !== String(b?.id)) throw new Error(`first ${JSON.stringify(a)}, second ${JSON.stringify(b)}`);
 			if (String(a.id) === id) throw new Error('upsert reused the record made by Create');
 			return `id ${a.id} both times`;
+		}, { exit: false });
+		await step('N5b. Node Create with External ID: creates when new, refuses when it exists', async () => {
+			const externalId = `n8n-smoke-create-${stamp}`;
+			const [a] = await runNode(rec('create', { externalId, fields: { jsonFields: fields({ companyName: `${name} create` }) } }));
+			if (!a?.id) throw new Error(`no id in ${JSON.stringify(a)}`);
+			made.push(String(a.id));
+			let refused = '';
+			try {
+				await runNode(rec('create', { externalId, fields: { jsonFields: fields({ companyName: `${name} overwritten` }) } }));
+			} catch (e) {
+				refused = String(e.message);
+			}
+			if (!/already exists/.test(refused)) throw new Error(`second Create was not refused: ${refused.slice(0, 120) || 'no error'}`);
+			const [r] = await runNode(rec('get', { recordId: String(a.id) }));
+			if (r.companyName !== `${name} create`) throw new Error('the existing record was changed');
+			return `created id ${a.id}; second Create refused; record not changed`;
 		}, { exit: false });
 	} catch {
 		process.exitCode = 1;

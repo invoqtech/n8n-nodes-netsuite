@@ -28,12 +28,40 @@ export function normalizeAccountId(accountId: string): string {
 		.replace(/_/g, '-');
 }
 
+/**
+ * The account ID as a host name label. It becomes part of the host that
+ * receives the signed token request, so anything but letters, digits and
+ * hyphens is refused: "evil.example/x#" would send the request elsewhere.
+ */
+export function accountHostLabel(accountId: string): string {
+	const label = normalizeAccountId(accountId);
+	if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(label)) {
+		throw new Error(
+			'NetSuite Account ID is not valid: use letters, digits, hyphen and underscore only (for example 1234567 or 1234567_SB1).',
+		);
+	}
+	return label;
+}
+
+/**
+ * A record type, table or field name that goes into a URL path or a query.
+ * Workflow data and AI tools can supply these values, so only letters, digits
+ * and underscore pass: "salesOrder/1/!transform/invoice?x=" is refused.
+ */
+export function assertIdentifier(value: string, label: string): string {
+	const text = String(value ?? '').trim();
+	if (!/^[A-Za-z0-9_]+$/.test(text)) {
+		throw new Error(`${label} is not valid: use letters, digits and underscore only (received ${JSON.stringify(text.slice(0, 60))}).`);
+	}
+	return text;
+}
+
 export function buildSuiteTalkBaseUrl(accountId: string): string {
-	return `https://${normalizeAccountId(accountId)}.suitetalk.api.netsuite.com/services/rest`;
+	return `https://${accountHostLabel(accountId)}.suitetalk.api.netsuite.com/services/rest`;
 }
 
 export function buildRestletBaseUrl(accountId: string): string {
-	return `https://${normalizeAccountId(accountId)}.restlets.api.netsuite.com/app/site/hosting/restlet.nl`;
+	return `https://${accountHostLabel(accountId)}.restlets.api.netsuite.com/app/site/hosting/restlet.nl`;
 }
 
 // ---------------------------------------------------------------------------
@@ -57,6 +85,59 @@ export const WM_ID_COLUMN = 'ns_trigger_id';
 export interface TriggerState {
 	watermark: string;
 	boundaryIds: string[];
+	/** The settings this state belongs to; see triggerStateKey */
+	key?: string;
+}
+
+/**
+ * Identifies what a trigger state was collected for. A watermark of one
+ * record type, event or date field means nothing for another: after such a
+ * change the trigger takes a new baseline instead of replaying old records.
+ */
+export function triggerStateKey(parts: {
+	table: string;
+	typeCode?: string;
+	event: string;
+	watermarkField: string;
+}): string {
+	return [parts.table, parts.typeCode ?? '', parts.event, parts.watermarkField].map((p) => String(p).toLowerCase()).join('|');
+}
+
+/**
+ * State to continue from, or undefined when a new baseline is needed.
+ * State saved before 1.2.1 has no key: it is kept and takes the current key.
+ */
+export function usableTriggerState(state: TriggerState | undefined, key: string): TriggerState | undefined {
+	if (!state || !state.watermark) return undefined;
+	if (state.key !== undefined && state.key !== key) return undefined;
+	return state;
+}
+
+export const DEFAULT_SETTLE_SECONDS = 30;
+
+/**
+ * Upper limit of a poll: rows newer than "NetSuite now minus settle time" wait
+ * for the next poll. NetSuite stamps a record when the save starts and makes
+ * it visible when the save commits, which can be seconds later (scripts,
+ * workflows, imports). Without the limit a poll can move the watermark past a
+ * record that is not visible yet, and that record is then never delivered.
+ */
+function settleLimit(column: string, settleSeconds: number | undefined): string {
+	const seconds = Math.max(0, Math.floor(Number(settleSeconds ?? 0) || 0));
+	return seconds > 0 ? ` AND ${column} <= SYSDATE - ${seconds}/86400` : '';
+}
+
+/**
+ * The user's extra WHERE conditions. From node version 2 they are wrapped in
+ * parentheses: "a = 1 OR b = 2" appended as written would escape the watermark
+ * condition and return every "b = 2" row on each poll.
+ */
+function extraFilter(additionalFilters: string, wrap: boolean): string {
+	const text = String(additionalFilters ?? '').trim();
+	if (!text) return '';
+	if (!wrap) return ` ${text}`;
+	const condition = text.replace(/^AND\b\s*/i, '');
+	return condition ? ` AND (${condition})` : '';
 }
 
 /** Shift a NetSuite-local timestamp by whole hours without involving any time zone */
@@ -199,6 +280,8 @@ export function buildTriggerQuery(opts: {
 	after?: TriggerCursor;
 	/** v2 "updated": the modified time must be this many seconds after the created time */
 	updatedGraceSeconds?: number;
+	/** Leave rows newer than NetSuite's clock minus this many seconds for the next poll */
+	settleSeconds?: number;
 }): string {
 	const wmField = opts.event === 'created' ? opts.dateCreatedField : opts.dateModifiedField;
 	const since = `TO_DATE('${opts.watermark}', '${NS_TS_FORMAT}')`;
@@ -222,9 +305,8 @@ export function buildTriggerQuery(opts: {
 			where += ` AND t.${opts.dateCreatedField} < ${since}`;
 		}
 	}
-	if (opts.additionalFilters.trim()) {
-		where += ` ${opts.additionalFilters.trim()}`;
-	}
+	where += settleLimit(`t.${wmField}`, opts.settleSeconds);
+	where += extraFilter(opts.additionalFilters, (opts.typeVersion ?? 1) >= 2);
 	return (
 		`SELECT ${selected}, t.id AS ${WM_ID_COLUMN}, TO_CHAR(t.${wmField}, '${NS_TS_FORMAT}') AS ${WM_COLUMN} ` +
 		`FROM ${opts.recordType} t WHERE ${where} ORDER BY t.${wmField}, t.id`
@@ -272,6 +354,8 @@ export function buildDeletedRecordQuery(opts: {
 	watermark: string;
 	/** Continue after this row instead of starting at the watermark */
 	after?: TriggerCursor;
+	/** Leave rows newer than NetSuite's clock minus this many seconds for the next poll */
+	settleSeconds?: number;
 }): string {
 	const c = DELETED_RECORD_COLUMNS;
 	const since = `TO_DATE('${opts.watermark}', '${NS_TS_FORMAT}')`;
@@ -280,7 +364,8 @@ export function buildDeletedRecordQuery(opts: {
 		? afterCursor(`t.${c.deletedDate}`, `t.${c.recordId}`, opts.after)
 		: `t.${c.deletedDate} >= ${since}`;
 	let where = `${start} AND ${buildDeletedTypeFilter(opts.recordType)}`;
-	if (opts.additionalFilters.trim()) where += ` ${opts.additionalFilters.trim()}`;
+	where += settleLimit(`t.${c.deletedDate}`, opts.settleSeconds);
+	where += extraFilter(opts.additionalFilters, true);
 	return (
 		`SELECT ${selected}, t.${c.recordId} AS ${WM_ID_COLUMN}, TO_CHAR(t.${c.deletedDate}, '${NS_TS_FORMAT}') AS ${WM_COLUMN} ` +
 		`FROM ${DELETED_RECORD_TABLE} t WHERE ${where} ORDER BY t.${c.deletedDate}, t.${c.recordId}`
@@ -304,6 +389,8 @@ export function applyWatermark(
 		const wm = String(row[WM_COLUMN] ?? '');
 		const id = String(row[WM_ID_COLUMN] ?? '');
 		if (wm === state.watermark && seen.has(id)) continue;
+		// Never go back: a row older than the watermark was delivered by an earlier poll
+		if (wm < state.watermark) continue;
 
 		if (wm > watermark) {
 			watermark = wm;
@@ -318,7 +405,10 @@ export function applyWatermark(
 		items.push(item);
 	}
 
-	return { items, next: { watermark, boundaryIds: [...boundary] } };
+	return {
+		items,
+		next: { watermark, boundaryIds: [...boundary], ...(state.key !== undefined ? { key: state.key } : {}) },
+	};
 }
 
 export const TRIGGER_PAGE_SIZE = 1000;
@@ -577,14 +667,25 @@ export function netSuiteErrorCodes(body: IDataObject | undefined): string[] {
 	return codes;
 }
 
-const CONCURRENCY_CODES = ['CONCURRENCY_LIMIT_EXCEEDED', 'REQUEST_LIMIT_EXCEEDED'];
+const CONCURRENCY_CODES = new Set(['CONCURRENCY_LIMIT_EXCEEDED', 'REQUEST_LIMIT_EXCEEDED', 'SSS_REQUEST_LIMIT_EXCEEDED']);
 
+/**
+ * NetSuite refused the request for its concurrency limit, so it did not run.
+ * Only the error code field counts, and only on HTTP 429 or 400. A search of
+ * the whole message is not safe: a Restlet that created a record and then
+ * reports "... SSS_REQUEST_LIMIT_EXCEEDED" from its own outbound call in a
+ * 500 response would be sent again, and the record created twice.
+ */
 export function isConcurrencyError(error: unknown): boolean {
+	const status = extractStatusCode(error);
+	if (status !== 429 && status !== 400) return false;
 	const body = extractErrorBody(error);
-	const haystack = [...netSuiteErrorCodes(body), body ? JSON.stringify(body) : '', String((error as AnyError)?.message ?? '')]
-		.join(' ')
-		.toUpperCase();
-	return CONCURRENCY_CODES.some((code) => haystack.includes(code));
+	const codes = netSuiteErrorCodes(body);
+	const restlet = body?.error;
+	if (restlet && typeof restlet === 'object' && (restlet as IDataObject).code) {
+		codes.push(String((restlet as IDataObject).code));
+	}
+	return codes.some((code) => CONCURRENCY_CODES.has(code.trim().toUpperCase()));
 }
 
 const NETWORK_ERROR_CODES = new Set([
@@ -653,6 +754,11 @@ export function parseNetSuiteError(error: unknown): string {
 // Retry policy
 // ---------------------------------------------------------------------------
 
+/**
+ * NetSuite ends a synchronous REST request after 15 minutes. A shorter limit
+ * here could stop a write that NetSuite is still processing.
+ */
+export const DEFAULT_REQUEST_TIMEOUT_MS = 16 * 60 * 1000;
 export const RETRY_BASE_MS = 1000;
 export const RETRY_CAP_MS = 30000;
 export const DEFAULT_MAX_RETRIES = 4; // five attempts in total
@@ -717,6 +823,8 @@ export function isIdempotentMethod(method: string | undefined): boolean {
 }
 
 export interface RetryOptions {
+	/** The execution's cancel signal: when it aborts, waits end and nothing more is sent */
+	signal?: AbortSignal;
 	/** Retries after the first attempt. 0 disables retrying. */
 	maxRetries?: number;
 	/** Whether the request may be repeated safely after a 5xx or network error */
@@ -727,11 +835,30 @@ export interface RetryOptions {
 }
 
 /** Run `send`, retrying per getRetryDecision. Pure apart from the injected sleep. */
+/** Resolves when the signal aborts; never when there is no signal */
+function aborted(signal: AbortSignal | undefined): Promise<void> {
+	return new Promise((resolve) => {
+		if (!signal) return;
+		if (signal.aborted) return resolve();
+		signal.addEventListener('abort', () => resolve(), { once: true });
+	});
+}
+
+export class ExecutionCancelledError extends Error {
+	constructor() {
+		super('The execution was stopped: the NetSuite request was not sent.');
+		this.name = 'ExecutionCancelledError';
+	}
+}
+
 export async function requestWithRetry<T>(send: () => Promise<T>, opts: RetryOptions = {}): Promise<T> {
 	const maxRetries = Math.max(0, Math.floor(opts.maxRetries ?? DEFAULT_MAX_RETRIES));
 	const idempotent = opts.idempotent ?? false;
 	const wait = opts.sleep ?? sleep;
+	const signal = opts.signal;
 	for (let attempt = 0; ; attempt++) {
+		// A stopped execution sends nothing more: not the first request, not a retry
+		if (signal?.aborted) throw new ExecutionCancelledError();
 		let failure: unknown;
 		try {
 			return await send();
@@ -743,7 +870,7 @@ export async function requestWithRetry<T>(send: () => Promise<T>, opts: RetryOpt
 		const decision = getRetryDecision(failure, { idempotent, attempt, random: opts.random });
 		if (!decision.retry) throw failure;
 		opts.onRetry?.({ attempt: attempt + 1, delayMs: decision.delayMs, reason: decision.reason });
-		await wait(decision.delayMs);
+		await Promise.race([wait(decision.delayMs), aborted(signal)]);
 	}
 }
 
@@ -856,6 +983,11 @@ export async function netSuiteRequest(
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 ): Promise<any> {
 	const idempotent = retry.idempotent ?? isIdempotentMethod(options.method);
+	const cancellable = this as { getExecutionCancelSignal?: () => AbortSignal | undefined };
+	const signal =
+		typeof cancellable.getExecutionCancelSignal === 'function' ? cancellable.getExecutionCancelSignal() : undefined;
+	// Without a timeout a hung connection holds the execution and a concurrency slot for ever
+	options = { timeout: DEFAULT_REQUEST_TIMEOUT_MS, ...options, ...(signal ? { abortSignal: signal } : {}) };
 	return await requestWithRetry(
 		// The slot covers one attempt: it is free again while a retry waits
 		async () =>
@@ -872,6 +1004,7 @@ export async function netSuiteRequest(
 		{
 			maxRetries: retry.maxRetries,
 			idempotent,
+			signal,
 			onRetry: ({ attempt, delayMs, reason }) =>
 				this.logger.warn(
 					`NetSuite request ${options.method ?? 'GET'} ${options.url} failed (${reason}); retry ${attempt} in ${delayMs} ms`,
@@ -1119,6 +1252,43 @@ export function buildWriteQs(options: { replaceSublists?: string; replaceSelecte
 	if (sublists.length) qs.replace = sublists.join(',');
 	if (options.replaceSelectedFields) qs.replaceSelectedFields = 'true';
 	return qs;
+}
+
+/**
+ * Whether sending the same upsert (PUT eid:) twice gives the same record.
+ * A sublist in the body breaks that: the first PUT creates the record, the
+ * second is an update, and an update adds the lines again unless the sublist
+ * is named in "Replace Sublists". Such a request is not sent again after a
+ * failure that leaves the result unknown (502/503/504, network error).
+ */
+export function isRepeatableUpsert(body: unknown, replaceSublists: unknown): boolean {
+	if (!body || typeof body !== 'object' || Array.isArray(body)) return true;
+	const replaced = new Set(
+		String(replaceSublists ?? '')
+			.split(',')
+			.map((name) => name.trim().toLowerCase())
+			.filter(Boolean),
+	);
+	for (const [name, value] of Object.entries(body as IDataObject)) {
+		const lines = value && typeof value === 'object' && !Array.isArray(value) ? (value as IDataObject).items : undefined;
+		if (Array.isArray(lines) && lines.length > 0 && !replaced.has(name.toLowerCase())) return false;
+	}
+	return true;
+}
+
+/** The request failed without telling whether NetSuite processed it */
+export function isUnknownOutcome(error: unknown): boolean {
+	const status = extractStatusCode(error);
+	return status === 502 || status === 503 || status === 504 || isNetworkError(error);
+}
+
+/** v1 sends record IDs as typed; refuse the characters that would change the URL */
+export function assertPathValue(value: string, label: string): string {
+	const text = String(value ?? '');
+	if (/[/?#\\\s]/.test(text)) {
+		throw new Error(`${label} is not valid: it must not contain /, ?, #, \\ or spaces.`);
+	}
+	return text;
 }
 
 export function buildTransformPath(fromType: string, id: string, toType: string): string {

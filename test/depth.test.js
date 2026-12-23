@@ -127,7 +127,11 @@ test('trigger v2: deleted event polls deletedrecord; items carry no _triggerMeta
 	const [out] = await new NetSuiteTrigger().poll.call(ctx);
 	assert.match(ctx.calls[0].body.q, /FROM deletedrecord t WHERE t\.deleteddate >= /);
 	assert.deepEqual(out[0].json, { recordid: '7', name: 'Acme' });
-	assert.deepEqual(ctx.staticData.trigger, { watermark: '2026-10-17 09:01:00', boundaryIds: ['7'] });
+	assert.deepEqual(ctx.staticData.trigger, {
+		watermark: '2026-10-17 09:01:00',
+		boundaryIds: ['7'],
+		key: 'deleted:customer||deleted|deleteddate',
+	});
 });
 
 test('trigger v2 polls the transaction table for salesOrder; v1 keeps _triggerMeta', async () => {
