@@ -366,19 +366,19 @@ await step('14. Trigger paging: continue after the last row, every row once', as
 	return `${rows.length} rows in ${pages} pages, all unique, equal to NetSuite's count; ${before.seconds} different seconds, so page limits fall inside equal timestamps`;
 });
 
-await step('15. Trigger settle time: SYSDATE works and is on the same clock as the record timestamps', async () => {
+await step(`15. Trigger settle time: ${u.NS_NOW} works and no record is after it`, async () => {
 	const f = `'${u.NS_TS_FORMAT}'`;
 	const clock = (
 		await suiteql(
-			`SELECT TO_CHAR(SYSDATE, ${f}) AS now, TO_CHAR(MAX(lastmodifieddate), ${f}) AS newest, ` +
-				`SUM(CASE WHEN lastmodifieddate > SYSDATE THEN 1 ELSE 0 END) AS ahead FROM customer`,
+			`SELECT TO_CHAR(${u.NS_NOW}, ${f}) AS now, TO_CHAR(MAX(lastmodifieddate), ${f}) AS newest, ` +
+				`SUM(CASE WHEN lastmodifieddate > ${u.NS_NOW} THEN 1 ELSE 0 END) AS ahead FROM customer`,
 			1,
 			0,
 		)
 	).items?.[0];
-	if (!clock?.now) throw new Error('SYSDATE returned nothing');
-	// A record stamped after SYSDATE means the two clocks differ: the settle limit would delay records
-	if (Number(clock.ahead) > 0) throw new Error(`${clock.ahead} record(s) have a timestamp after SYSDATE (${clock.now}); newest ${clock.newest}`);
+	if (!clock?.now) throw new Error(`${u.NS_NOW} returned nothing`);
+	// A record stamped after "now" means the two clocks differ: the settle limit would delay records
+	if (Number(clock.ahead) > 0) throw new Error(`${clock.ahead} record(s) have a timestamp after ${u.NS_NOW} (${clock.now}); newest ${clock.newest}`);
 	const q = u.buildTriggerQuery({
 		recordType: 'customer',
 		event: 'createdOrUpdated',
@@ -391,7 +391,7 @@ await step('15. Trigger settle time: SYSDATE works and is on the same clock as t
 		settleSeconds: u.DEFAULT_SETTLE_SECONDS,
 	});
 	const rows = (await suiteql(q, 5, 0)).items || [];
-	return `SYSDATE ${clock.now}, newest record ${clock.newest}, none after SYSDATE; query with settle limit and a filter in parentheses accepted (${rows.length} row(s))`;
+	return `${u.NS_NOW} ${clock.now}, newest record ${clock.newest}, none after it; query with settle limit and a filter in parentheses accepted (${rows.length} row(s))`;
 });
 
 await step('16. Create check: GET of an external ID that does not exist is a 404', async () => {
@@ -440,6 +440,18 @@ if (process.env.NS_SMOKE_WRITE === '1') {
 			additionalFilters: `AND t.id = ${Number(recordId)}`,
 			watermark: u.EPOCH_WATERMARK,
 		});
+	const updatedOrNewQuery = (recordId, settleSeconds) =>
+		u.buildTriggerQuery({
+			recordType: 'customer',
+			event: 'createdOrUpdated',
+			typeVersion: 2,
+			fields: 't.id',
+			dateCreatedField: u.DEFAULT_CREATED_FIELD,
+			dateModifiedField: u.DEFAULT_MODIFIED_FIELD,
+			additionalFilters: `t.id = ${Number(recordId)}`,
+			watermark: u.EPOCH_WATERMARK,
+			settleSeconds,
+		});
 	const created = await step(`W1. Create customer by upsert to eid:${externalId} (204 + Location)`, async () => {
 		const res = await authed({ method: 'PUT', url: upsertUrl, body, headers: json, returnFullResponse: true });
 		const result = u.buildWriteResult(res);
@@ -465,31 +477,22 @@ if (process.env.NS_SMOKE_WRITE === '1') {
 			{ exit: false },
 		);
 		await step(
-			'W1c. Settle time: which "now" is on the same clock as a record made now',
+			`W1c. Settle time: a record made now is 0 to 120 s old on the ${u.NS_NOW} clock`,
 			async () => {
-				const f = `'${u.NS_TS_FORMAT}'`;
-				const one = async (q) => (await suiteql(q, 1)).items?.[0] ?? {};
-				const shown = (await one(`SELECT TO_CHAR(lastmodifieddate, ${f}) AS v FROM customer WHERE id = ${Number(id)}`)).v;
-				const report = [`record shows ${shown}`];
-				for (const now of ['SYSDATE', 'CURRENT_DATE', 'CURRENT_TIMESTAMP', 'SYSTIMESTAMP', 'LOCALTIMESTAMP']) {
-					try {
-						const text = (await one(`SELECT TO_CHAR(${now}, ${f}) AS v FROM customer WHERE id = ${Number(id)}`)).v;
-						const n = async (cond) => Number((await one(`SELECT COUNT(*) AS n FROM customer WHERE id = ${Number(id)} AND ${cond}`)).n);
-						const after = await n(`lastmodifieddate > ${now}`);
-						const recent = await n(`lastmodifieddate > ${now} - 120/86400`);
-						const old = await n(`lastmodifieddate <= ${now} - 3600/86400`);
-						const same = after === 0 && recent === 1 && old === 0;
-						report.push(`${now} shows ${text}: record after now ${after}, within 2 min ${recent}, older than 1 h ${old} => ${same ? 'SAME CLOCK' : 'DIFFERENT CLOCK'}`);
-					} catch (e) {
-						report.push(`${now}: ${failureLine(e).slice(0, 60)}`);
-					}
+				const n = async (cond) =>
+					Number((await suiteql(`SELECT COUNT(*) AS n FROM customer WHERE id = ${Number(id)} AND ${cond}`, 1)).items?.[0]?.n);
+				// Measured in this sandbox: SYSDATE was 8 hours behind the records; CURRENT_DATE matched.
+				const after = await n(`lastmodifieddate > ${u.NS_NOW}`);
+				const recent = await n(`lastmodifieddate > ${u.NS_NOW} - 120/86400`);
+				if (after !== 0 || recent !== 1) {
+					throw new Error(`different clock: record after now ${after}, within 2 minutes ${recent}`);
 				}
+				const held = (await suiteql(updatedOrNewQuery(id, 3600), 5)).items || [];
+				const seen = (await suiteql(updatedOrNewQuery(id, 0), 5)).items || [];
+				if (held.length !== 0 || seen.length !== 1) throw new Error(`settle 3600 s returned ${held.length} row(s), settle 0 returned ${seen.length}`);
 				const byExternalId = await authed({ method: 'GET', url: upsertUrl, qs: { fields: 'id' } });
 				if (String(byExternalId.id) !== id) throw new Error(`GET by external ID returned id ${byExternalId.id}`);
-				report.push('GET by external ID with fields=id returns the internal ID');
-				console.log('');
-				for (const line of report) console.log(`     ${line}`);
-				return 'measured';
+				return 'same clock; the trigger query holds the record back with a long settle time and returns it with none; GET by external ID returns the internal ID';
 			},
 			{ exit: false },
 		);
