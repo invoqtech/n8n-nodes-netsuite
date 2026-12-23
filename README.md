@@ -146,6 +146,14 @@ Replace the internal IDs with ones from your account. On Update, sent lines are 
 
 Write a query or start from a template (active customers, open invoices, recent sales orders and vendor bills, inventory levels, employees). With **Return All**, end the query with `ORDER BY` (for example `ORDER BY t.id`) so pages cannot overlap.
 
+**Values from workflow data.** Do not put an expression inside the query text: a quote in the data ends the string and changes the query. Write `?` in the query and add the values under **Options > Query Parameters**, in order:
+
+```sql
+SELECT id, companyname FROM customer WHERE email = ? AND id IN ?
+```
+
+Parameter 1: `{{ $json.email }}` (Text). Parameter 2: `{{ $json.ids }}` (Number; a list fills the `IN ?`). Text is quoted and its quotes are doubled, a Number must be a plain decimal number, a Boolean becomes `'T'` or `'F'`, and an empty value becomes `NULL`. A `?` inside a quoted string or a comment is left alone.
+
 NetSuite serves at most 100,000 rows of one query. To read more, set **Options > Page By Column** to a column of the result that is a unique whole number, usually `id`. The node then orders the query by that column and reads it in passes of up to 100,000 rows. Your own `ORDER BY` is not needed in that case, and a join must still return each value of the column once.
 
 ```sql

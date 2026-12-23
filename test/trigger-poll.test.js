@@ -40,8 +40,14 @@ test('next poll queries from the watermark, pages, strips helper columns and sav
 		responses: [{ items: page1, hasMore: true }, { items: [row('1001', '2026-12-01 10:00:09')], hasMore: false }],
 	});
 	assert.equal(calls.length, 2);
-	assert.deepEqual(calls.map((c) => c.qs), [{ limit: 1000, offset: 0 }, { limit: 1000, offset: 1000 }]);
+	// Page 2 continues after the last row of page 1, not at an offset
+	assert.deepEqual(calls.map((c) => c.qs), [{ limit: 1000, offset: 0 }, { limit: 1000, offset: 0 }]);
 	assert.match(calls[0].body.q, /t\.lastmodifieddate >= TO_DATE\('2026-12-01 10:00:00'/);
+	assert.match(
+		calls[1].body.q,
+		/\(t\.lastmodifieddate > TO_DATE\('2026-12-01 10:00:05', '[^']+'\) OR \(t\.lastmodifieddate = TO_DATE\('2026-12-01 10:00:05', '[^']+'\) AND t\.id > 1000\)\)/,
+	);
+	assert.equal(json[0]._triggerMeta.query, calls[0].body.q, 'the reported query is the first one');
 	assert.equal(json.length, 1001);
 	assert.deepEqual(Object.keys(json[0]).sort(), ['_triggerMeta', 'id']);
 	assert.equal(json[0]._triggerMeta.polledFrom, '2026-12-01 10:00:00');

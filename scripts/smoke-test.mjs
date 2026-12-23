@@ -9,6 +9,8 @@
 //   NS_PRIVATE_KEY_FILE=./private.pem node scripts/smoke-test.mjs [recordType]
 //
 // NS_PRIVATE_KEY (the PEM itself) can replace NS_PRIVATE_KEY_FILE.
+// NS_SMOKE_VERBOSE=1 prints NetSuite's response body when a step fails (off by
+// default, because CI logs of a public repository are public).
 // NS_SMOKE_WRITE=1 creates, reads, updates and deletes one customer through
 // an external-ID upsert (sandbox only). NS_SMOKE_SUBSIDIARY sets its
 // subsidiary internal ID (required in OneWorld accounts).
@@ -60,6 +62,16 @@ async function httpRequest(opts) {
 	return data;
 }
 
+const failureLine = (e) => {
+	const status = u.extractStatusCode(e) ?? e.response?.status;
+	const codes = u.netSuiteErrorCodes(u.extractErrorBody(e) ?? e.response?.data);
+	if (process.env.NS_SMOKE_VERBOSE === '1') {
+		return e.response ? JSON.stringify(e.response.data).slice(0, 600) : e.message;
+	}
+	if (status || codes.length) return `HTTP ${status ?? '?'}${codes.length ? ` ${codes.join(',')}` : ''}`;
+	return String(e.message).slice(0, 200);
+};
+
 const cred = new NetSuiteInvoqApi();
 // A failing step exits, except with { exit: false }: then it throws so a
 // cleanup step can still run.
@@ -71,7 +83,9 @@ const step = async (name, fn, { exit = true } = {}) => {
 		return out;
 	} catch (e) {
 		console.log('FAIL');
-		console.error('  ', e.response ? JSON.stringify(e.response.data).slice(0, 600) : e.message);
+		// Logs of a public repository are public: print the status and NetSuite's
+		// error codes, not the response body. NS_SMOKE_VERBOSE=1 prints the body.
+		console.error('  ', failureLine(e));
 		if (exit) process.exit(1);
 		throw e;
 	}
@@ -276,6 +290,75 @@ await step('12. SuiteQL 100,000-row cap: detected, and key-based paging continue
 		full = `; full read: ${all.items.length} unique rows in ${all.pages} requests, ${Math.round((Date.now() - started) / 1000)}s`;
 	}
 	return `${first.totalResults} rows; capped at ${cap} (offset ${cap}: ${past}); ${next.totalResults} rows remain after id ${lastId}${full}`;
+});
+
+await step('13. Query parameters: a quote in a value cannot change the query', async () => {
+	const count = async (q) => Number((await suiteql(q, 1, 0)).items?.[0]?.n ?? NaN);
+	const total = await count('SELECT COUNT(*) AS n FROM customer');
+	const attack = "x' OR '1'='1";
+	const bound = await count(
+		u.bindSuiteQLParameters('SELECT COUNT(*) AS n FROM customer WHERE companyname = ?', [{ value: attack }]),
+	);
+	if (!(total > 0)) throw new Error('no customers to compare with');
+	if (bound !== 0) throw new Error(`the bound query matched ${bound} row(s), expected 0`);
+	const id = (await suiteql('SELECT MAX(id) AS id FROM customer', 1, 0)).items?.[0]?.id;
+	const list = await suiteql(
+		u.bindSuiteQLParameters('SELECT id FROM customer WHERE id IN ? AND isinactive = ?', [
+			{ value: [id, id], type: 'number' },
+			{ value: false, type: 'boolean' },
+		]),
+		5,
+		0,
+	);
+	return `${total} customers; injection text as a parameter matched 0; number list and boolean accepted (${(list.items || []).length} row)`;
+});
+
+await step('14. Trigger paging: continue after the last row, every row once', async () => {
+	const f = `'${u.NS_TS_FORMAT}'`;
+	const want = 2500;
+	const edge = await suiteql(
+		`SELECT TO_CHAR(lastmodifieddate, ${f}) AS wm FROM ${u.TRANSACTION_TABLE} ORDER BY lastmodifieddate DESC`,
+		1,
+		want,
+	);
+	const watermark = edge.items?.[0]?.wm;
+	if (!watermark) return `fewer than ${want} transactions: not checked`;
+	const where = `t.lastmodifieddate >= TO_DATE('${watermark}', ${f})`;
+	const counts = async () => {
+		const r = await suiteql(
+			`SELECT COUNT(*) AS n, COUNT(DISTINCT TO_CHAR(t.lastmodifieddate, ${f})) AS seconds FROM ${u.TRANSACTION_TABLE} t WHERE ${where}`,
+			1,
+			0,
+		);
+		return { n: Number(r.items?.[0]?.n), seconds: Number(r.items?.[0]?.seconds) };
+	};
+	const before = await counts();
+	const { rows, pages } = await u.collectTriggerRows(
+		async (q, limit, offset) => {
+			const r = await suiteql(q, limit, offset);
+			return { items: r.items || [], hasMore: Boolean(r.hasMore) };
+		},
+		(after) =>
+			u.buildTriggerQuery({
+				recordType: u.TRANSACTION_TABLE,
+				event: 'createdOrUpdated',
+				fields: 't.id',
+				dateCreatedField: u.TRANSACTION_CREATED_FIELD,
+				dateModifiedField: u.DEFAULT_MODIFIED_FIELD,
+				additionalFilters: '',
+				watermark,
+				typeVersion: 2,
+				after,
+			}),
+	);
+	const after = await counts();
+	const unique = new Set(rows.map((r) => String(r[u.WM_ID_COLUMN]))).size;
+	if (unique !== rows.length) throw new Error(`${rows.length - unique} repeated row(s)`);
+	if (pages < 2) throw new Error(`only ${pages} page: paging was not exercised`);
+	// The table can change during the read, so the row count must be between the two counts
+	const [lo, hi] = [Math.min(before.n, after.n), Math.max(before.n, after.n)];
+	if (rows.length < lo || rows.length > hi) throw new Error(`read ${rows.length} rows, NetSuite counts ${lo}..${hi}`);
+	return `${rows.length} rows in ${pages} pages, all unique, equal to NetSuite's count; ${before.seconds} different seconds, so page limits fall inside equal timestamps`;
 });
 
 if (process.env.NS_SMOKE_WRITE === '1') {
