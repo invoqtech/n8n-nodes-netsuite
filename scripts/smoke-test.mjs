@@ -388,6 +388,18 @@ if (process.env.NS_SMOKE_WRITE === '1') {
 	if (subsidiary) body.subsidiary = { id: String(subsidiary) };
 	const json = { 'Content-Type': 'application/json' };
 
+	// The v2 "Record Updated" query, narrowed to one record
+	const updatedQuery = (recordId) =>
+		u.buildTriggerQuery({
+			recordType: 'customer',
+			event: 'updated',
+			typeVersion: 2,
+			fields: 't.id',
+			dateCreatedField: u.DEFAULT_CREATED_FIELD,
+			dateModifiedField: u.DEFAULT_MODIFIED_FIELD,
+			additionalFilters: `AND t.id = ${Number(recordId)}`,
+			watermark: u.EPOCH_WATERMARK,
+		});
 	const created = await step(`W1. Create customer by upsert to eid:${externalId} (204 + Location)`, async () => {
 		const res = await authed({ method: 'PUT', url: upsertUrl, body, headers: json, returnFullResponse: true });
 		const result = u.buildWriteResult(res);
@@ -397,19 +409,18 @@ if (process.env.NS_SMOKE_WRITE === '1') {
 	const id = String(created.id);
 	try {
 		await step(
-			`W1b. Created and modified timestamps of the new customer`,
+			`W1b. "Record Updated" trigger query does not return the new customer`,
 			async () => {
 				const f = `'${u.NS_TS_FORMAT}'`;
 				const r = await suiteql(
-					`SELECT TO_CHAR(datecreated, ${f}) AS c, TO_CHAR(lastmodifieddate, ${f}) AS m, ` +
-						`CASE WHEN lastmodifieddate > datecreated THEN 'T' ELSE 'F' END AS later FROM customer WHERE id = ${Number(id)}`,
+					`SELECT TO_CHAR(datecreated, ${f}) AS c, TO_CHAR(lastmodifieddate, ${f}) AS m FROM customer WHERE id = ${Number(id)}`,
 					1,
 				);
 				const i = r.items?.[0];
 				if (!i) throw new Error('new customer not visible to SuiteQL yet');
-				// later = T means the v2 "Record Updated" trigger would also fire for brand-new records
-				if (i.later === 'T') throw new Error(`created ${i.c}, modified ${i.m}: modified is later than created`);
-				return `created ${i.c}, modified ${i.m}: not later, so a new record does not count as updated`;
+				const hits = (await suiteql(updatedQuery(id), 5)).items || [];
+				if (hits.length) throw new Error(`created ${i.c}, modified ${i.m}: the trigger would report the new record as updated`);
+				return `created ${i.c}, modified ${i.m}; with the ${u.DEFAULT_UPDATED_GRACE_SECONDS}-second margin the new record is not "updated"`;
 			},
 			{ exit: false },
 		);
@@ -437,6 +448,19 @@ if (process.env.NS_SMOKE_WRITE === '1') {
 			const again = u.buildWriteResult(res);
 			if (again.id && String(again.id) !== id) throw new Error(`second upsert returned id ${again.id}, expected ${id}`);
 			return again;
+		}, { exit: false });
+		await step('W4b. "Record Updated" trigger query returns the customer after a later edit', async () => {
+			const wait = (u.DEFAULT_UPDATED_GRACE_SECONDS + 2) * 1000;
+			await new Promise((resolve) => setTimeout(resolve, wait));
+			await authed({
+				method: 'PATCH',
+				url: `${recordBase}/${u.encodeRecordRef(id)}`,
+				body: { comments: 'edited after the margin' },
+				headers: json,
+			});
+			const hits = (await suiteql(updatedQuery(id), 5)).items || [];
+			if (hits.length !== 1) throw new Error(`expected 1 row, got ${hits.length}`);
+			return `edited ${wait / 1000}s later: reported as updated`;
 		}, { exit: false });
 	} catch {
 		process.exitCode = 1;

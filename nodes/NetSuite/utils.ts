@@ -180,6 +180,9 @@ function afterCursor(wmColumn: string, idColumn: string, after: TriggerCursor): 
 	return `(${wmColumn} > ${at} OR (${wmColumn} = ${at} AND ${idColumn} > ${after.id}))`;
 }
 
+/** Default margin, in seconds, between created and modified before a record counts as updated */
+export const DEFAULT_UPDATED_GRACE_SECONDS = 5;
+
 export function buildTriggerQuery(opts: {
 	recordType: string;
 	event: string;
@@ -194,6 +197,8 @@ export function buildTriggerQuery(opts: {
 	typeVersion?: number;
 	/** Continue after this row instead of starting at the watermark */
 	after?: TriggerCursor;
+	/** v2 "updated": the modified time must be this many seconds after the created time */
+	updatedGraceSeconds?: number;
 }): string {
 	const wmField = opts.event === 'created' ? opts.dateCreatedField : opts.dateModifiedField;
 	const since = `TO_DATE('${opts.watermark}', '${NS_TS_FORMAT}')`;
@@ -207,7 +212,12 @@ export function buildTriggerQuery(opts: {
 			// Modified after it was created, however old the creation is. The v1
 			// form (created before the watermark) dropped records created after
 			// the watermark and edited before the next poll.
-			where += ` AND t.${opts.dateModifiedField} > t.${opts.dateCreatedField}`;
+			// NetSuite can stamp a new record's modified time a second or more
+			// after its created time (seen in a sandbox: 1 second), so "after"
+			// needs a margin or brand-new records count as updated.
+			const grace = Math.max(0, Math.floor(Number(opts.updatedGraceSeconds ?? DEFAULT_UPDATED_GRACE_SECONDS) || 0));
+			const created = grace > 0 ? `t.${opts.dateCreatedField} + ${grace}/86400` : `t.${opts.dateCreatedField}`;
+			where += ` AND t.${opts.dateModifiedField} > ${created}`;
 		} else {
 			where += ` AND t.${opts.dateCreatedField} < ${since}`;
 		}

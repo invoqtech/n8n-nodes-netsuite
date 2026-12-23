@@ -7,6 +7,8 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 - **Trigger could skip a record that was never delivered later** — the trigger read its pages by offset. A record edited or deleted while the pages were read moved the rows behind it, so one row was skipped, and the watermark then passed it. Pages now continue after the last row read (timestamp, then internal ID). Applies to both node versions; the output is the same.
 
+- **Trigger "Record Updated" could report a new record** (v2) — NetSuite can save a new record with a modified time after its created time (seen in a sandbox: 1 second). A record now counts as updated only when the modified time is more than 5 seconds after the created time. Change the margin with **Ignore Edits Within (Seconds)**; 0 gives the 1.1.0 behaviour.
+
 ### Added
 - **SuiteQL Query Parameters** (v2) — values for `?` placeholders in the query, written into it as literals (text, number, boolean, or a list for `IN ?`). A quote in the data can no longer change the query. A query without parameters is sent as written.
 

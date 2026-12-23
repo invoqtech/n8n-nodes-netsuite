@@ -115,7 +115,7 @@ test('trigger queries with a cursor keep the type and extra filters', () => {
 		dateCreatedField: 'createddate', dateModifiedField: 'lastmodifieddate',
 		additionalFilters: "AND t.status = 'B'", watermark: '2026-12-01 10:00:00', after,
 	});
-	assert.match(q, /WHERE \(t\.lastmodifieddate > TO_DATE\('2026-12-01 10:00:05'[^)]+\) OR \(t\.lastmodifieddate = TO_DATE\('2026-12-01 10:00:05'[^)]+\) AND t\.id > 42\)\) AND t\.type = 'SalesOrd' AND t\.lastmodifieddate > t\.createddate AND t\.status = 'B' ORDER BY t\.lastmodifieddate, t\.id$/);
+	assert.match(q, /WHERE \(t\.lastmodifieddate > TO_DATE\('2026-12-01 10:00:05'[^)]+\) OR \(t\.lastmodifieddate = TO_DATE\('2026-12-01 10:00:05'[^)]+\) AND t\.id > 42\)\) AND t\.type = 'SalesOrd' AND t\.lastmodifieddate > t\.createddate \+ 5\/86400 AND t\.status = 'B' ORDER BY t\.lastmodifieddate, t\.id$/);
 	assert.doesNotMatch(q, /10:00:00/);
 	const d = u.buildDeletedRecordQuery({ recordType: 'customer', fields: '*', additionalFilters: '', watermark: '2026-12-01 10:00:00', after });
 	assert.match(d, /\(t\.deleteddate > TO_DATE\('2026-12-01 10:00:05'[^)]+\) OR \(t\.deleteddate = TO_DATE\('2026-12-01 10:00:05'[^)]+\) AND t\.recordid > 42\)\) AND UPPER/);
@@ -127,4 +127,14 @@ test('a cursor that is not a timestamp and a whole number is refused', () => {
 	assert.throws(() => u.buildTriggerQuery({ ...base, after: { watermark: "x' OR '1'='1", id: '1' } }), /Invalid trigger cursor/);
 	assert.equal(u.triggerCursorOf({ [WM_COLUMN]: 'x', [WM_ID_COLUMN]: '1' }), undefined);
 	assert.equal(u.triggerCursorOf(undefined), undefined);
+});
+
+test('"updated" in v2 needs the modified time to pass the created time by a margin', () => {
+	const base = { recordType: 'customer', event: 'updated', typeVersion: 2, fields: '*', dateCreatedField: 'datecreated', dateModifiedField: 'lastmodifieddate', additionalFilters: '', watermark: '2026-12-01 10:00:00' };
+	assert.match(u.buildTriggerQuery(base), /AND t\.lastmodifieddate > t\.datecreated \+ 5\/86400 ORDER BY/);
+	assert.match(u.buildTriggerQuery({ ...base, updatedGraceSeconds: 30.9 }), /> t\.datecreated \+ 30\/86400 ORDER BY/);
+	assert.match(u.buildTriggerQuery({ ...base, updatedGraceSeconds: 0 }), /AND t\.lastmodifieddate > t\.datecreated ORDER BY/);
+	assert.match(u.buildTriggerQuery({ ...base, updatedGraceSeconds: -4 }), /AND t\.lastmodifieddate > t\.datecreated ORDER BY/);
+	// Version 1 keeps its own definition
+	assert.match(u.buildTriggerQuery({ ...base, typeVersion: 1 }), /AND t\.datecreated < TO_DATE\(/);
 });

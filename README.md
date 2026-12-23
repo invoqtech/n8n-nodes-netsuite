@@ -182,7 +182,7 @@ Polls with SuiteQL at the interval you set and emits new or changed records.
 | Event | Fires when |
 |---|---|
 | Record Created | The created date is newer than the last poll |
-| Record Updated | The record was modified since the last poll, after it was created |
+| Record Updated | The record was modified since the last poll, more than 5 seconds after it was created (v2). NetSuite can save a new record with a modified time a second after the created time, so a margin is needed. Change it with **Options > Ignore Edits Within (Seconds)** |
 | Record Created or Updated | Either |
 | Record Deleted (v2) | A row for this record type appears in the `deletedrecord` table (ID, type and name only) |
 
