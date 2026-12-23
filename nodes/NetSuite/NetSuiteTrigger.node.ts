@@ -14,10 +14,10 @@ import {
 	buildDeletedRecordQuery,
 	buildSuiteTalkBaseUrl,
 	buildTriggerQuery,
+	collectTriggerRows,
 	concurrencyLimitFor,
 	DEFAULT_MAX_RETRIES,
 	EPOCH_WATERMARK,
-	MAX_PAGES,
 	netSuiteRequest,
 	parseNetSuiteError,
 	recordTypeProperty,
@@ -26,6 +26,7 @@ import {
 	shiftTimestamp,
 	type TriggerState,
 	WM_COLUMN,
+	type TriggerCursor,
 } from './utils';
 
 export class NetSuiteTrigger implements INodeType {
@@ -316,38 +317,37 @@ export class NetSuiteTrigger implements INodeType {
 				state = { watermark: shiftTimestamp(latest, -lookbackHours), boundaryIds: [] };
 			}
 
-			query = isDeletedEvent
-				? buildDeletedRecordQuery({
-						recordType,
-						fields: returnFields,
-						additionalFilters,
-						watermark: state.watermark,
-					})
-				: buildTriggerQuery({
-						recordType: source.table,
-						typeCode: source.typeCode,
-						typeVersion,
-						event,
-						fields: returnFields,
-						dateCreatedField: source.createdField,
-						dateModifiedField: source.modifiedField,
-						additionalFilters,
-						watermark: state.watermark,
-					});
+			const from = state.watermark;
+			const buildQuery = (after?: TriggerCursor) =>
+				isDeletedEvent
+					? buildDeletedRecordQuery({
+							recordType,
+							fields: returnFields,
+							additionalFilters,
+							watermark: from,
+							after,
+						})
+					: buildTriggerQuery({
+							recordType: source.table,
+							typeCode: source.typeCode,
+							typeVersion,
+							event,
+							fields: returnFields,
+							dateCreatedField: source.createdField,
+							dateModifiedField: source.modifiedField,
+							additionalFilters,
+							watermark: from,
+							after,
+						});
+			query = buildQuery();
 			this.logger.debug(`NetSuite Trigger polling: ${query}`);
 
-			const rows: IDataObject[] = [];
-			let offset = 0;
-			let pageCount = 0;
-			let hasMore = true;
-			while (hasMore && pageCount < MAX_PAGES) {
-				pageCount++;
-				const response = await runSuiteQL(query, 1000, offset);
-				const pageItems = (response.items as IDataObject[]) || [];
-				rows.push(...pageItems);
-				hasMore = Boolean(response.hasMore) && pageItems.length > 0;
-				offset += pageItems.length;
-			}
+			const { rows } = await collectTriggerRows(async (q, limit, offset) => {
+				query = q;
+				const response = await runSuiteQL(q, limit, offset);
+				return { items: (response.items as IDataObject[]) || [], hasMore: Boolean(response.hasMore) };
+			}, buildQuery);
+			query = buildQuery();
 
 			const { items, next } = applyWatermark(rows, state);
 			if (!isManualRun) {

@@ -156,6 +156,30 @@ export function buildBaselineQuery(recordType: string, watermarkField: string, t
 	);
 }
 
+/** The last row of a trigger page: the next page starts after it */
+export interface TriggerCursor {
+	watermark: string;
+	id: string;
+}
+
+const TS_PATTERN = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
+
+/** The cursor for the row, or undefined when the row cannot be continued from */
+export function triggerCursorOf(row: IDataObject | undefined): TriggerCursor | undefined {
+	const watermark = String(row?.[WM_COLUMN] ?? '');
+	const id = String(row?.[WM_ID_COLUMN] ?? '');
+	return TS_PATTERN.test(watermark) && /^\d+$/.test(id) ? { watermark, id } : undefined;
+}
+
+/** Rows that sort after the cursor in (timestamp, id) order */
+function afterCursor(wmColumn: string, idColumn: string, after: TriggerCursor): string {
+	if (!TS_PATTERN.test(after.watermark) || !/^\d+$/.test(after.id)) {
+		throw new Error('Invalid trigger cursor');
+	}
+	const at = `TO_DATE('${after.watermark}', '${NS_TS_FORMAT}')`;
+	return `(${wmColumn} > ${at} OR (${wmColumn} = ${at} AND ${idColumn} > ${after.id}))`;
+}
+
 export function buildTriggerQuery(opts: {
 	recordType: string;
 	event: string;
@@ -168,11 +192,13 @@ export function buildTriggerQuery(opts: {
 	typeCode?: string;
 	/** Node version; 2+ uses the corrected "updated" definition */
 	typeVersion?: number;
+	/** Continue after this row instead of starting at the watermark */
+	after?: TriggerCursor;
 }): string {
 	const wmField = opts.event === 'created' ? opts.dateCreatedField : opts.dateModifiedField;
 	const since = `TO_DATE('${opts.watermark}', '${NS_TS_FORMAT}')`;
 	const selected = opts.fields.trim() === '*' || !opts.fields.trim() ? 't.*' : opts.fields;
-	let where = `t.${wmField} >= ${since}`;
+	let where = opts.after ? afterCursor(`t.${wmField}`, 't.id', opts.after) : `t.${wmField} >= ${since}`;
 	if (opts.typeCode) {
 		where += ` AND ${typeCodeFilter(opts.typeCode, 't.')}`;
 	}
@@ -234,11 +260,16 @@ export function buildDeletedRecordQuery(opts: {
 	fields: string;
 	additionalFilters: string;
 	watermark: string;
+	/** Continue after this row instead of starting at the watermark */
+	after?: TriggerCursor;
 }): string {
 	const c = DELETED_RECORD_COLUMNS;
 	const since = `TO_DATE('${opts.watermark}', '${NS_TS_FORMAT}')`;
 	const selected = opts.fields.trim() === '*' || !opts.fields.trim() ? 't.*' : opts.fields;
-	let where = `t.${c.deletedDate} >= ${since} AND ${buildDeletedTypeFilter(opts.recordType)}`;
+	const start = opts.after
+		? afterCursor(`t.${c.deletedDate}`, `t.${c.recordId}`, opts.after)
+		: `t.${c.deletedDate} >= ${since}`;
+	let where = `${start} AND ${buildDeletedTypeFilter(opts.recordType)}`;
 	if (opts.additionalFilters.trim()) where += ` ${opts.additionalFilters.trim()}`;
 	return (
 		`SELECT ${selected}, t.${c.recordId} AS ${WM_ID_COLUMN}, TO_CHAR(t.${c.deletedDate}, '${NS_TS_FORMAT}') AS ${WM_COLUMN} ` +
@@ -278,6 +309,161 @@ export function applyWatermark(
 	}
 
 	return { items, next: { watermark, boundaryIds: [...boundary] } };
+}
+
+export const TRIGGER_PAGE_SIZE = 1000;
+
+/**
+ * Read every row of a trigger query.
+ *
+ * Pages continue after the last row read (timestamp, then ID) instead of by
+ * offset. With an offset, a record that is edited or deleted while the pages
+ * are read moves the rows behind it, so one row is skipped and, because the
+ * watermark then passes it, never delivered. A page whose last row has no
+ * usable timestamp and whole-number ID falls back to the offset.
+ */
+export async function collectTriggerRows(
+	fetchPage: (query: string, limit: number, offset: number) => Promise<{ items: IDataObject[]; hasMore: boolean }>,
+	buildQuery: (after?: TriggerCursor) => string,
+	opts: { pageSize?: number; maxPages?: number } = {},
+): Promise<{ rows: IDataObject[]; truncated: boolean; pages: number; lastQuery: string }> {
+	const pageSize = opts.pageSize ?? TRIGGER_PAGE_SIZE;
+	const maxPages = opts.maxPages ?? MAX_PAGES;
+	const rows: IDataObject[] = [];
+	const seen = new Set<string>();
+	let query = buildQuery();
+	let offset = 0;
+	let pages = 0;
+	let more = true;
+	while (more && pages < maxPages) {
+		pages++;
+		const page = await fetchPage(query, pageSize, offset);
+		let added = 0;
+		for (const row of page.items) {
+			const key = `${String(row[WM_COLUMN] ?? '')}|${String(row[WM_ID_COLUMN] ?? '')}`;
+			if (seen.has(key)) continue;
+			seen.add(key);
+			rows.push(row);
+			added++;
+		}
+		more = page.hasMore && page.items.length > 0 && added > 0;
+		if (!more) break;
+		const cursor = triggerCursorOf(page.items[page.items.length - 1]);
+		if (cursor) {
+			query = buildQuery(cursor);
+			offset = 0;
+		} else {
+			offset += page.items.length;
+		}
+	}
+	return { rows, truncated: more, pages, lastQuery: query };
+}
+
+// ---------------------------------------------------------------------------
+// SuiteQL parameters
+//
+// The SuiteQL REST endpoint takes the query as one string and has no bind
+// parameters. Values that come from workflow data are therefore written into
+// the query as literals here, in one place, so a quote in a value cannot end
+// the string and change the query.
+// ---------------------------------------------------------------------------
+
+export type SuiteQLParameterType = 'text' | 'number' | 'boolean';
+
+type LiteralResult = { text: string } | { problem: string };
+
+function toLiteral(value: unknown, type: SuiteQLParameterType): LiteralResult {
+	if (Array.isArray(value)) {
+		if (value.length === 0) return { problem: 'a list parameter must have at least one value' };
+		const parts: string[] = [];
+		for (const v of value) {
+			const r = Array.isArray(v) ? { problem: 'a list parameter must not contain a list' } : toLiteral(v, type);
+			if ('problem' in r) return r;
+			parts.push(r.text);
+		}
+		return { text: `(${parts.join(', ')})` };
+	}
+	if (value === null || value === undefined) return { text: 'NULL' };
+	if (typeof value === 'object') {
+		return { problem: 'a parameter must be text, a number, true / false, or a list of those' };
+	}
+	if (type === 'number') {
+		const text = String(value).trim();
+		if (!/^-?\d+(\.\d+)?$/.test(text)) return { problem: `"${text.slice(0, 40)}" is not a number` };
+		return { text };
+	}
+	if (type === 'boolean') {
+		const text = String(value).trim().toLowerCase();
+		if (['true', 't', '1'].includes(text)) return { text: "'T'" };
+		if (['false', 'f', '0'].includes(text)) return { text: "'F'" };
+		return { problem: `"${text.slice(0, 40)}" is not true or false` };
+	}
+	const text = String(value);
+	if (text.includes('\u0000')) return { problem: 'a text parameter must not contain a NUL character' };
+	return { text: `'${text.replace(/'/g, "''")}'` };
+}
+
+/** One value as a SuiteQL literal. An array becomes a list for IN ?. */
+export function suiteQLLiteral(value: unknown, type: SuiteQLParameterType = 'text'): string {
+	const r = toLiteral(value, type);
+	if ('problem' in r) throw new Error(r.problem);
+	return r.text;
+}
+
+/**
+ * Replace each ? in the query with the matching value as a literal. A ? inside
+ * a quoted string, a quoted name or a comment is left alone. The number of
+ * placeholders must match the number of values.
+ */
+export function bindSuiteQLParameters(
+	query: string,
+	parameters: Array<{ value: unknown; type?: SuiteQLParameterType }>,
+): string {
+	let out = '';
+	let used = 0;
+	let i = 0;
+	const copyUntil = (end: string, from: number, doubled: boolean): number => {
+		let j = from;
+		while (j < query.length) {
+			if (query.startsWith(end, j)) {
+				if (doubled && query[j + 1] === end) {
+					j += 2;
+					continue;
+				}
+				return j + end.length;
+			}
+			j++;
+		}
+		return query.length;
+	};
+	while (i < query.length) {
+		const ch = query[i];
+		let end = -1;
+		if (ch === "'" || ch === '"') end = copyUntil(ch, i + 1, true);
+		else if (query.startsWith('--', i)) end = copyUntil('\n', i + 2, false);
+		else if (query.startsWith('/*', i)) end = copyUntil('*/', i + 2, false);
+		if (end >= 0) {
+			out += query.slice(i, end);
+			i = end;
+			continue;
+		}
+		if (ch === '?') {
+			if (used >= parameters.length) {
+				throw new Error(`The query has more ? placeholders than the ${parameters.length} parameter(s) given`);
+			}
+			const r = toLiteral(parameters[used].value, parameters[used].type ?? 'text');
+			if ('problem' in r) throw new Error(`Query parameter ${used + 1}: ${r.problem}`);
+			out += r.text;
+			used++;
+		} else {
+			out += ch;
+		}
+		i++;
+	}
+	if (used < parameters.length) {
+		throw new Error(`${parameters.length} parameter(s) given, but the query has ${used} ? placeholder(s)`);
+	}
+	return out;
 }
 
 // ---------------------------------------------------------------------------

@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Trigger could skip a record that was never delivered later** — the trigger read its pages by offset. A record edited or deleted while the pages were read moved the rows behind it, so one row was skipped, and the watermark then passed it. Pages now continue after the last row read (timestamp, then internal ID). Applies to both node versions; the output is the same.
+
+### Added
+- **SuiteQL Query Parameters** (v2) — values for `?` placeholders in the query, written into it as literals (text, number, boolean, or a list for `IN ?`). A quote in the data can no longer change the query. A query without parameters is sent as written.
+
+### Changed
+- The sandbox smoke test prints the HTTP status and NetSuite error codes when a step fails, not the response body (`NS_SMOKE_VERBOSE=1` prints the body).
+
 ## [1.1.0] - 2026-12-09
 
 Both nodes are now versioned. Existing nodes stay on version 1 and keep their behaviour; new nodes are version 2. Changes marked (v2) apply to version 2 only. Items that depend on NetSuite behaviour not yet checked against a live account are listed in `VERIFY_IN_SANDBOX.md`.

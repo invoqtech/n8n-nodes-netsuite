@@ -32,6 +32,8 @@ import {
 	searchRecordTypes,
 	shapeSuiteQlRow,
 	SUITEQL_TEMPLATES,
+	bindSuiteQLParameters,
+	type SuiteQLParameterType,
 } from './utils';
 
 export class NetSuite implements INodeType {
@@ -764,6 +766,43 @@ export class NetSuite implements INodeType {
 							"Whether to turn 'T' / 'F' into true / false and plain decimal strings (no leading zeros, exactly representable) into numbers. SuiteQL returns every value as a string.",
 					},
 					{
+						displayName: 'Query Parameters',
+						name: 'queryParameters',
+						type: 'fixedCollection',
+						typeOptions: { multipleValues: true },
+						placeholder: 'Add Parameter',
+						default: {},
+						description:
+							'Values for the ? placeholders in the query, in order. Each value is written into the query as a literal, so a quote in the data cannot change the query. Use this instead of an expression inside the query text.',
+						options: [
+							{
+								displayName: 'Parameter',
+								name: 'values',
+								values: [
+									{
+										displayName: 'Type',
+										name: 'type',
+										type: 'options',
+										default: 'text',
+										options: [
+											{ name: 'Boolean', value: 'boolean', description: "Written as 'T' or 'F'" },
+											{ name: 'Number', value: 'number' },
+											{ name: 'Text', value: 'text' },
+										],
+									},
+									{
+										displayName: 'Value',
+										name: 'value',
+										type: 'string',
+										default: '',
+										description:
+											'The value for the next ? in the query. An expression that returns a list fills an IN (?) list. An empty expression result is written as NULL.',
+									},
+								],
+							},
+						],
+					},
+					{
 						displayName: 'Page By Column',
 						name: 'pageByColumn',
 						type: 'string',
@@ -1264,11 +1303,24 @@ async function executeRecord(ctx: OperationContext, operation: string, i: number
 async function executeSuiteQL(ctx: OperationContext, i: number): Promise<IDataObject[]> {
 	const { fn, suiteTalkBase } = ctx;
 	const queryTemplate = fn.getNodeParameter('queryTemplate', i, 'custom') as string;
-	const query =
+	const rawQuery =
 		queryTemplate === 'custom' ? (fn.getNodeParameter('query', i) as string) : SUITEQL_TEMPLATES[queryTemplate];
 	const returnAll = fn.getNodeParameter('returnAll', i, false) as boolean;
 	const limit = returnAll ? NETSUITE_MAX_PAGE_SIZE : (fn.getNodeParameter('limit', i, 50) as number);
 	const options = ctx.typeVersion >= 2 ? (fn.getNodeParameter('suiteqlOptions', i, {}) as IDataObject) : {};
+	const parameters = ((options.queryParameters as IDataObject | undefined)?.values ?? []) as Array<{
+		value: unknown;
+		type?: SuiteQLParameterType;
+	}>;
+	let query = rawQuery;
+	// Without parameters the query is sent as written, so a ? in an existing query keeps working
+	if (parameters.length > 0) {
+		try {
+			query = bindSuiteQLParameters(rawQuery, parameters);
+		} catch (error) {
+			throw new NodeOperationError(fn.getNode(), (error as Error).message, { itemIndex: i });
+		}
+	}
 
 	const fetchPage = async (q: string, pageLimit: number, offset: number) => {
 		const response = (await ctx.request(

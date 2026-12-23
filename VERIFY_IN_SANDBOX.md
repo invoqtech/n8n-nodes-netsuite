@@ -38,6 +38,8 @@ assumption.
 | 6 | Transaction trigger mapping | Partly: 12 of 16 type codes seen. `CashSale`, `Estimate`, `ItemRcpt`, `TrnfrOrd` have no rows in this account |
 | 7 | "Record Updated" definition (trigger v2) | Confirmed for customer: a record created through REST has modified = created. In `transaction`, 90,816 of 191,696 rows have modified = created and none has modified < created; a transaction created through the UI was not checked |
 | 8 | Deleted records | Confirmed for customer: `recordtypeid` = `customer`, `type` = `CUSTOMER`, and the trigger's type filter matches the row. A sales order was not deleted |
+| 7b | Trigger paging | Offline: pages continue after the last row (timestamp, ID), so an edit or a delete during the read cannot skip a row. Live: smoke step 14 reads about 2,500 `transaction` rows in pages of 1,000 and compares with NetSuite's count |
+| 7c | SuiteQL query parameters | Live: smoke step 13 sends injection text as a parameter and expects 0 rows |
 | 9 | Transform | Open |
 | 10 | Sublist replace options | Open |
 | 11 | Concurrency errors and Retry-After | Confirmed: HTTP 429 with `o:errorCode` `CONCURRENCY_LIMIT_EXCEEDED` and `Retry-After: 60`; the node retries it. 2 of 25 parallel SuiteQL calls were rejected; with Max Concurrent Requests 3 none of the same 25 was |
