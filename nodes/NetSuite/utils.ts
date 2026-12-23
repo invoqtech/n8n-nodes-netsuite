@@ -129,10 +129,16 @@ export const DEFAULT_SETTLE_SECONDS = 30;
  * hours behind the records, which would have held every record back 8 hours.
  */
 export const NS_NOW = 'CURRENT_DATE';
+/**
+ * "Now" on the clock of deletedrecord.deleteddate. That column is not shown in
+ * the session's time zone (the table has deleteddateusertz for that): in the
+ * same sandbox it was on the SYSDATE clock, 8 hours from CURRENT_DATE.
+ */
+export const NS_DELETED_NOW = 'SYSDATE';
 
-function settleLimit(column: string, settleSeconds: number | undefined): string {
+function settleLimit(column: string, settleSeconds: number | undefined, now: string = NS_NOW): string {
 	const seconds = Math.max(0, Math.floor(Number(settleSeconds ?? 0) || 0));
-	return seconds > 0 ? ` AND ${column} <= ${NS_NOW} - ${seconds}/86400` : '';
+	return seconds > 0 ? ` AND ${column} <= ${now} - ${seconds}/86400` : '';
 }
 
 /**
@@ -372,7 +378,7 @@ export function buildDeletedRecordQuery(opts: {
 		? afterCursor(`t.${c.deletedDate}`, `t.${c.recordId}`, opts.after)
 		: `t.${c.deletedDate} >= ${since}`;
 	let where = `${start} AND ${buildDeletedTypeFilter(opts.recordType)}`;
-	where += settleLimit(`t.${c.deletedDate}`, opts.settleSeconds);
+	where += settleLimit(`t.${c.deletedDate}`, opts.settleSeconds, NS_DELETED_NOW);
 	where += extraFilter(opts.additionalFilters, true);
 	return (
 		`SELECT ${selected}, t.${c.recordId} AS ${WM_ID_COLUMN}, TO_CHAR(t.${c.deletedDate}, '${NS_TS_FORMAT}') AS ${WM_COLUMN} ` +

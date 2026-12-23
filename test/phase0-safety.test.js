@@ -35,7 +35,8 @@ test('0.1 trigger query leaves rows newer than "NetSuite now minus settle time" 
 	assert.match(triggerQuery({ settleSeconds: 45, after: { watermark: '2026-12-01 10:00:05', id: '7' } }), /AND t\.lastmodifieddate <= CURRENT_DATE - 45\/86400/);
 	assert.match(
 		u.buildDeletedRecordQuery({ recordType: 'customer', fields: '*', additionalFilters: '', watermark: '2026-12-01 10:00:00', settleSeconds: 30 }),
-		/t\.deleteddate <= CURRENT_DATE - 30\/86400/,
+		// deleteddate is on the server clock, not the session clock (measured in a sandbox)
+		/t\.deleteddate <= SYSDATE - 30\/86400/,
 	);
 });
 

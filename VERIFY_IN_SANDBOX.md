@@ -268,6 +268,11 @@ with `SYSDATE` would have held every record back for 8 hours.
 
 The trigger uses `t.<date field> <= CURRENT_DATE - <seconds>/86400`.
 
+`deletedrecord.deleteddate` is different: it is on the `SYSDATE` clock (the
+table has a second column, `deleteddateusertz`, for the session's zone). A
+deletion made a moment before showed 13:33:45 with `CURRENT_DATE` at 21:33:46.
+The deleted event uses `t.deleteddate <= SYSDATE - <seconds>/86400` (step W6b).
+
 **Check.** Smoke test step 15 (no record is after CURRENT_DATE) and step W1c
 (a record made now is 0 to 120 seconds old on that clock; the trigger query
 holds it back with a long settle time and returns it with none). Both run in
