@@ -641,7 +641,7 @@ if (process.env.NS_SMOKE_WRITE === '1') {
 			tpl &&
 			(await explore('T2. Node Create sales order with two lines', async () => {
 				const [r] = await runNode(
-					order('create', { fields: { jsonFields: JSON.stringify({ entity: { id: tpl.entity }, item: { items: [line(1), line(2)] } }) } }),
+					order('create', { fields: { jsonFields: JSON.stringify({ entity: { id: tpl.entity }, orderStatus: { id: 'B' }, item: { items: [line(1), line(2)] } }) } }),
 				);
 				if (!r?.id) throw new Error('no id returned');
 				tx.push({ type: 'salesOrder', id: String(r.id) });
