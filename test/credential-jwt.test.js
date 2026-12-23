@@ -52,7 +52,9 @@ test('token exchange posts a valid PS256 client assertion to the account token U
 	assert.equal(payload.aud, tokenUrl);
 	assert.deepEqual(payload.scope, ['restlets', 'rest_webservices']);
 	assert.ok(payload.exp - payload.iat <= 3600, 'NetSuite rejects assertions valid for more than 60 minutes');
-	assert.ok(Math.abs(payload.iat - Date.now() / 1000) < 5);
+	// Issued 30 s in the past (n8n clock ahead of NetSuite), valid for 5 minutes
+	assert.ok(Math.abs(payload.iat - (Date.now() / 1000 - 30)) < 5);
+	assert.ok(Math.abs(payload.exp - (Date.now() / 1000 + 300)) < 5);
 
 	const ok = crypto.verify('sha256', Buffer.from(`${h}.${p}`), {
 		key: publicKey,
@@ -119,6 +121,17 @@ test('authenticate adds the bearer token and keeps existing headers', async () =
 
 test('authenticate without a token fails clearly', async () => {
 	await assert.rejects(new NetSuiteInvoqApi().authenticate(creds(), { url: 'x' }), /access token is missing/);
+});
+
+test('0.12 consumer key and certificate ID are trimmed before they go into the assertion', async () => {
+	const { calls } = await exchange(creds({ consumerKey: '  ck-123 \n', certificateId: '\tcert-abc ' }));
+	const [h, p] = new URLSearchParams(calls[0].body).get('client_assertion').split('.');
+	assert.equal(b64url(h).kid, 'cert-abc');
+	assert.equal(b64url(p).iss, 'ck-123');
+});
+
+test('0.10 the token request is never sent to a host made from a bad account ID', async () => {
+	await assert.rejects(() => exchange(creds({ accountId: 'evil.example/x#' })), /Account ID is not valid/);
 });
 
 test('access token field is expirable so n8n re-runs preAuthentication on 401', () => {

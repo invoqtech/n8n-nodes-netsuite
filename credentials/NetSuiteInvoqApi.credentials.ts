@@ -27,7 +27,7 @@ function base64urlEncodeBuffer(buf: Buffer): string {
 	return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-import { normalizeAccountId } from '../nodes/NetSuite/utils';
+import { accountHostLabel } from '../nodes/NetSuite/utils';
 import { preAuthenticateWithRotation } from '../nodes/NetSuite/certificates';
 
 
@@ -87,30 +87,34 @@ export function describePrivateKey(raw: string): string {
  * The form body is sent as a pre-encoded string so the signed client_assertion
  * reaches NetSuite byte for byte. Returns the raw access_token string.
  */
+export const JWT_CLOCK_SKEW_SECONDS = 30;
+export const JWT_LIFETIME_SECONDS = 300;
+
 async function exchangeForAccessToken(
 	helper: IHttpRequestHelper,
 	credentials: ICredentialDataDecryptedObject,
 ): Promise<string> {
 	// --- Validate inputs ---
+	// Trimmed once: a pasted space or line break in the key or ID gives a 401 with no useful message
 	const rawAccountId = credentials.accountId as string;
-	const consumerKey = credentials.consumerKey as string;
-	const certificateId = credentials.certificateId as string;
+	const consumerKey = String(credentials.consumerKey ?? '').trim();
+	const certificateId = String(credentials.certificateId ?? '').trim();
 	const rawPrivateKey = credentials.privateKey as string;
 
 	if (!rawAccountId || !rawAccountId.trim()) {
 		throw new Error('NetSuite credential error: Account ID is empty.');
 	}
-	if (!consumerKey || !consumerKey.trim()) {
+	if (!consumerKey) {
 		throw new Error('NetSuite credential error: Consumer Key is empty.');
 	}
-	if (!certificateId || !certificateId.trim()) {
+	if (!certificateId) {
 		throw new Error('NetSuite credential error: Certificate ID is empty.');
 	}
 	if (!rawPrivateKey || !rawPrivateKey.trim()) {
 		throw new Error('NetSuite credential error: Certificate Private Key is empty.');
 	}
 
-	const accountId = normalizeAccountId(rawAccountId);
+	const accountId = accountHostLabel(rawAccountId);
 	const privateKey = normalizePem(rawPrivateKey);
 	const tokenUrl = `https://${accountId}.suitetalk.api.netsuite.com/services/rest/auth/oauth2/v1/token`;
 	const now = Math.floor(Date.now() / 1000);
@@ -120,8 +124,10 @@ async function exchangeForAccessToken(
 	const payload = {
 		iss: consumerKey,
 		scope: ['restlets', 'rest_webservices'],
-		iat: now,
-		exp: now + 3600,
+		// The n8n clock can be ahead of NetSuite's: an "issued at" in the future is refused.
+		// The assertion is used once, at once, so it does not need NetSuite's 60-minute maximum.
+		iat: now - JWT_CLOCK_SKEW_SECONDS,
+		exp: now + JWT_LIFETIME_SECONDS,
 		aud: tokenUrl,
 	};
 

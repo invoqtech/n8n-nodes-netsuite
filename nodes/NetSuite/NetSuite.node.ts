@@ -10,6 +10,11 @@ import { NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
 
 import { listCertificates, revokeCertificate } from './certificates';
 import {
+	assertIdentifier,
+	assertPathValue,
+	extractStatusCode,
+	isRepeatableUpsert,
+	isUnknownOutcome,
 	buildRestletBaseUrl,
 	buildSuiteTalkBaseUrl,
 	buildTransformPath,
@@ -436,7 +441,7 @@ export class NetSuite implements INodeType {
 				default: '',
 				placeholder: 'e.g. SHOPIFY-ORDER-1001',
 				description:
-					'Recommended for transactions. When set, the record is created with PUT /record/v1/{type}/eid:{value} instead of POST, which makes the call safe to retry: a repeated request finds the record created the first time instead of creating a duplicate. NetSuite stores the value as the record\'s External ID.',
+					'Recommended for transactions. NetSuite stores the value as the record\'s External ID. If a record with this External ID exists, Create fails and changes nothing (use Create or Update to change it). After a failure that does not say whether NetSuite created the record, the node looks for the External ID and does not create a second record.',
 				displayOptions: {
 					show: {
 						'@version': [{ _cnd: { gte: 2 } }],
@@ -1005,7 +1010,8 @@ export class NetSuite implements INodeType {
 				}
 
 				const errorMessage = parseNetSuiteError(error);
-				this.logger.error(`NetSuite error: ${errorMessage}`, { error });
+				// Message only: the error object can hold the request headers (access token) and body
+				this.logger.error(`NetSuite error: ${errorMessage}`);
 
 				if (this.continueOnFail()) {
 					returnData.push({ json: { error: errorMessage }, pairedItem: { item: i } });
@@ -1101,12 +1107,62 @@ function reportCap(
 	}
 }
 
+/**
+ * "Return Full Record": read the record that was just written. The write is
+ * done, so a failed read must not turn the item into an error: a retry of the
+ * item would write a second time. The ID is returned with a warning instead.
+ */
+async function readAfterWrite(ctx: OperationContext, url: string, result: IDataObject): Promise<IDataObject> {
+	try {
+		return (await ctx.request({ method: 'GET', url })) as IDataObject;
+	} catch (error) {
+		const warning = `The record was written, but the read after it failed: ${parseNetSuiteError(error)}`;
+		if (typeof ctx.fn.addExecutionHints === 'function') {
+			ctx.fn.addExecutionHints({ message: warning, type: 'warning', location: 'outputPane' });
+		}
+		return { ...result, warning };
+	}
+}
+
+/** A request whose failure the caller inspects before it decides to report it */
+async function attempt(
+	ctx: OperationContext,
+	options: IHttpRequestOptions,
+	idempotent?: boolean,
+): Promise<{ response?: unknown; failure?: unknown }> {
+	try {
+		return { response: await ctx.request(options, idempotent) };
+	} catch (failure) {
+		return { failure: failure ?? new Error('Unknown error') };
+	}
+}
+
+/**
+ * Look for a record by its external ID. `id` is set when it exists; `failure`
+ * when NetSuite did not answer the question (anything but a 404).
+ */
+async function findByExternalId(ctx: OperationContext, url: string): Promise<{ id?: string; failure?: unknown }> {
+	const { response, failure } = await attempt(ctx, { method: 'GET', url, qs: { fields: 'id' } });
+	if (!failure) return { id: String((response as IDataObject)?.id ?? '') || 'unknown' };
+	return extractStatusCode(failure) === 404 ? {} : { failure };
+}
+
 async function executeRecord(ctx: OperationContext, operation: string, i: number): Promise<IDataObject[]> {
 	const { fn, suiteTalkBase, typeVersion } = ctx;
 	const isV2 = typeVersion >= 2;
-	const recordType = fn.getNodeParameter('recordType', i, '', { extractValue: true }) as string;
+	const checked = <T>(check: () => T): T => {
+		try {
+			return check();
+		} catch (error) {
+			throw new NodeOperationError(fn.getNode(), (error as Error).message, { itemIndex: i });
+		}
+	};
+	const recordType = checked(() =>
+		assertIdentifier(fn.getNodeParameter('recordType', i, '', { extractValue: true }) as string, 'Record Type'),
+	);
 	const recordUrl = `${suiteTalkBase}/record/v1/${recordType}`;
-	const refUrl = (id: string) => `${recordUrl}/${isV2 ? encodeRecordRef(id) : id}`;
+	const refUrl = (id: string) =>
+		`${recordUrl}/${isV2 ? encodeRecordRef(id) : checked(() => assertPathValue(id, 'Record ID'))}`;
 	const writeOptions = !isV2
 		? {}
 		: ((operation === 'transform'
@@ -1117,7 +1173,7 @@ async function executeRecord(ctx: OperationContext, operation: string, i: number
 	const finishWrite = async (response: unknown, fallbackId?: string): Promise<IDataObject[]> => {
 		const result = buildWriteResult(response, fallbackId);
 		if (writeOptions.returnFullRecord && result.id) {
-			return [(await ctx.request({ method: 'GET', url: refUrl(String(result.id)) })) as IDataObject];
+			return [await readAfterWrite(ctx, refUrl(String(result.id)), result)];
 		}
 		return [result];
 	};
@@ -1200,19 +1256,39 @@ async function executeRecord(ctx: OperationContext, operation: string, i: number
 		const body = jsonParameter(ctx, 'fields.jsonFields', 'Fields', i);
 		const externalId = isV2 ? String(fn.getNodeParameter('externalId', i, '') ?? '').trim() : '';
 		if (externalId) {
-			// Idempotent create: an upsert on the external ID can be retried safely.
-			const response = await ctx.request(
+			const url = `${suiteTalkBase}/record/v1/${buildUpsertPath(recordType, externalId, typeVersion)}`;
+			// Create must not change a record that is there already: the PUT below is an upsert.
+			const existing = await findByExternalId(ctx, url);
+			// Not known whether the record exists: stop, a PUT could change it
+			if (existing.failure) throw existing.failure;
+			if (existing.id) {
+				throw new NodeOperationError(
+					fn.getNode(),
+					`A ${recordType} with external ID "${externalId}" already exists (internal ID ${existing.id}). Nothing was changed.`,
+					{
+						itemIndex: i,
+						description: 'Use the operation "Create or Update" to change an existing record, or use a different external ID.',
+					},
+				);
+			}
+			const put = await attempt(
+				ctx,
 				{
 					method: 'PUT',
-					url: `${suiteTalkBase}/record/v1/${buildUpsertPath(recordType, externalId, typeVersion)}`,
+					url,
 					qs: writeQs,
 					body,
 					headers: { 'Content-Type': 'application/json' },
 					returnFullResponse: true,
 				},
-				true,
+				// With lines in the body a second PUT would add them again: see isRepeatableUpsert
+				isRepeatableUpsert(body, writeOptions.replaceSublists),
 			);
-			return await finishWrite(response);
+			if (!put.failure) return await finishWrite(put.response);
+			// Result unknown: the external ID tells whether NetSuite created the record.
+			const made = isUnknownOutcome(put.failure) ? await findByExternalId(ctx, url) : {};
+			if (!made.id) throw put.failure;
+			return await finishWrite(undefined, made.id === 'unknown' ? undefined : made.id);
 		}
 		// A plain POST is never retried on 5xx / network errors: it may already have created the record.
 		const response = await ctx.request(
@@ -1250,23 +1326,32 @@ async function executeRecord(ctx: OperationContext, operation: string, i: number
 
 	if (operation === 'upsert') {
 		const externalIdValue = requireParameter(ctx, 'externalIdValue', 'External ID Value', i);
-		const externalIdField = isV2 ? 'externalid' : (fn.getNodeParameter('externalIdField', i) as string);
+		const externalIdField = isV2
+			? 'externalid'
+			: checked(() => assertIdentifier(fn.getNodeParameter('externalIdField', i) as string, 'External ID Field'));
+		if (!isV2) checked(() => assertPathValue(externalIdValue, 'External ID Value'));
 		const body = jsonParameter(ctx, 'fields.jsonFields', 'Fields', i);
-		const response = await ctx.request({
-			method: 'PUT',
-			url: `${suiteTalkBase}/record/v1/${buildUpsertPath(recordType, externalIdValue, typeVersion, externalIdField)}`,
-			...(isV2 ? { qs: writeQs } : {}),
-			body,
-			headers: { 'Content-Type': 'application/json' },
-			...(isV2 ? { returnFullResponse: true } : {}),
-		});
+		const response = await ctx.request(
+			{
+				method: 'PUT',
+				url: `${suiteTalkBase}/record/v1/${buildUpsertPath(recordType, externalIdValue, typeVersion, externalIdField)}`,
+				...(isV2 ? { qs: writeQs } : {}),
+				body,
+				headers: { 'Content-Type': 'application/json' },
+				...(isV2 ? { returnFullResponse: true } : {}),
+			},
+			// v2: with lines in the body a second PUT would add them again (see isRepeatableUpsert)
+			isV2 ? isRepeatableUpsert(body, writeOptions.replaceSublists) : undefined,
+		);
 		if (!isV2) return response ? [response as IDataObject] : [];
 		return await finishWrite(response);
 	}
 
 	if (operation === 'transform' && isV2) {
 		const recordId = requireParameter(ctx, 'recordId', 'Record ID', i);
-		const targetType = requireParameter(ctx, 'targetRecordType', 'Target Record Type', i);
+		const targetType = checked(() =>
+			assertIdentifier(requireParameter(ctx, 'targetRecordType', 'Target Record Type', i), 'Target Record Type'),
+		);
 		const body = jsonParameter(ctx, 'fields.jsonFields', 'Fields', i);
 		// Creates a record: never retried on 5xx / network errors.
 		const response = await ctx.request(
@@ -1282,10 +1367,11 @@ async function executeRecord(ctx: OperationContext, operation: string, i: number
 		const result = buildWriteResult(response);
 		if (writeOptions.returnFullRecord && result.id) {
 			return [
-				(await ctx.request({
-					method: 'GET',
-					url: `${suiteTalkBase}/record/v1/${targetType}/${encodeRecordRef(String(result.id))}`,
-				})) as IDataObject,
+				await readAfterWrite(
+					ctx,
+					`${suiteTalkBase}/record/v1/${targetType}/${encodeRecordRef(String(result.id))}`,
+					result,
+				),
 			];
 		}
 		return [result];

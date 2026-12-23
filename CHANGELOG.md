@@ -2,6 +2,36 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.1] - 2026-12-23
+
+A safety release from a code audit. No new functions. Changes marked (v2) apply to node version 2 only.
+
+### Changed behaviour: read before you update
+- **Create with an External ID that exists now fails** (v2) — before, it changed the existing record without a warning, and added the lines of a transaction a second time. Use **Create or Update** to change an existing record. Create makes one more request (a read of the External ID).
+- **Trigger delivers a record 30 seconds after its timestamp** (v2) — see "Settle Time" below. Set **Settle Time (Seconds)** to 0 for the 1.2.0 timing.
+- **Trigger Additional Filters are put in parentheses** (v2) — `a = 1 OR b = 2` now means `AND (a = 1 OR b = 2)`.
+
+### Fixed: data loss and duplicates
+- **Trigger could lose a record that NetSuite saved slowly** (v2) — NetSuite sets the timestamp when a save starts, and the record becomes visible when the save completes. A poll between the two moved the watermark past the record. A scheduled poll now reads only records whose timestamp is at least **Settle Time (Seconds)** old (default 30), measured on NetSuite's clock. This also delivers a second edit made in the same second as the first.
+- **Trigger kept its position when the record type, event or date field changed** — it then replayed old records or compared the wrong dates. It now takes a new baseline after such a change. State from earlier releases continues.
+- **Trigger Additional Filters with `OR` returned old records on each poll** (v2). A record older than the watermark is now never delivered again (both versions).
+- **Create or Update with lines could add the lines twice** (v2) — after a 502, 503, 504 or network error the request was sent again, and NetSuite adds lines on an update. Such a request is now sent again only when it has no lines or the sublist is in **Replace Sublists**. Create with an External ID looks for the record after such a failure and reports success when NetSuite created it.
+- **A write that passed was reported as failed** (v2) — with **Return Full Record**, a failed read after the write made the item fail without the ID. The output is now `{ success, id, location, warning }`.
+- **A request could be repeated when the text of an error contained a limit code** — for example a Restlet that created a record and then returned 500 with `SSS_REQUEST_LIMIT_EXCEEDED` in its message. Only the error code field counts now, and only with HTTP 429 or 400.
+
+### Fixed: security
+- **The error log could contain the access token** — the log line had the full error object, which can hold request headers and the body. It now has the message only.
+- **Record Type, Target Record Type and (v1) Record ID are checked** before they go into the URL; the trigger checks the Record Type before it goes into the query. A value from workflow data or an AI tool can no longer change the request path.
+- **The Account ID is checked** before it becomes a host name.
+
+### Fixed: other
+- **Requests have a timeout** (16 minutes; NetSuite ends a request after 15), and a stopped execution ends retry waits and sends nothing more.
+- **Consumer Key and Certificate ID are trimmed** before use; a pasted space gave a 401.
+- **Token request allows 30 seconds of clock difference** and is valid for 5 minutes, not 60.
+
+### Not changed
+- **Automatic Certificate Rotation** stays experimental and off by default. The audit found that it can lock a credential when n8n does not save the new key. Do not enable it on a production credential.
+
 ## [1.2.0] - 2026-12-23
 
 ### Fixed

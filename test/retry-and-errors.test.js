@@ -67,7 +67,12 @@ test('which failures are retried, and for which requests', () => {
 	assert.equal(d(httpError(429, {}), false).retry, true);
 	assert.equal(d(wrapped(429, {}), false).retry, true);
 	assert.equal(d(httpError(400, nsBody('CONCURRENCY_LIMIT_EXCEEDED')), false).retry, true);
-	assert.equal(d(wrapped(403, nsBody('REQUEST_LIMIT_EXCEEDED')), false).retry, true);
+	assert.equal(d(wrapped(400, nsBody('REQUEST_LIMIT_EXCEEDED')), false).retry, true);
+	assert.equal(d(httpError(400, { error: { code: 'SSS_REQUEST_LIMIT_EXCEEDED', message: 'x' } }), false).retry, true);
+	// The code in the text of another failure is not a concurrency rejection: the request ran
+	assert.equal(d(httpError(500, { error: { code: 'UNEXPECTED_ERROR', message: 'https.post failed: SSS_REQUEST_LIMIT_EXCEEDED' } }), false).retry, false);
+	assert.equal(d(httpError(500, nsBody('REQUEST_LIMIT_EXCEEDED')), false).retry, false);
+	assert.equal(d(httpError(400, nsBody('USER_ERROR', 'see CONCURRENCY_LIMIT_EXCEEDED in the docs')), false).retry, false);
 	// 5xx gateway errors and network errors: idempotent only
 	for (const status of [502, 503, 504]) {
 		assert.equal(d(httpError(status, ''), true).retry, true, `${status} idempotent`);
@@ -174,8 +179,7 @@ test('create without External ID is a POST that is never retried on 503', async 
 	assert.equal(ctx.calls[0].method, 'POST');
 });
 
-test('create with External ID becomes a PUT to eid: and is retried on 503', async () => {
-	let n = 0;
+test('create with External ID checks that it is new, then PUTs to eid: and retries a 503', async () => {
 	const ctx = makeExecuteContext({
 		params: {
 			resource: 'record',
@@ -185,16 +189,15 @@ test('create with External ID becomes a PUT to eid: and is retried on 503', asyn
 			fields: { jsonFields: '{"entity":{"id":"5"}}' },
 			requestOptions: { maxRetries: 1 },
 		},
-		responder: () => {
-			n++;
-			if (n === 1) throw Object.assign(httpError(503, ''), { response: { status: 503, data: '', headers: { 'retry-after': '0' } } });
+		responder: (options, n) => {
+			if (n === 1) throw httpError(404, nsBody('NONEXISTENT_ID'));
+			if (n === 2) throw Object.assign(httpError(503, ''), { response: { status: 503, data: '', headers: { 'retry-after': '0' } } });
 			return { statusCode: 204, body: '', headers: { location: `${BASE}/record/v1/salesOrder/777` } };
 		},
 	});
 	const [out] = await new NetSuite().execute.call(ctx);
-	assert.equal(n, 2);
-	assert.equal(ctx.calls[0].method, 'PUT');
-	assert.equal(ctx.calls[0].url, `${BASE}/record/v1/salesOrder/eid:SHOP-1001`);
+	assert.deepEqual(ctx.calls.map((c) => c.method), ['GET', 'PUT', 'PUT']);
+	assert.equal(ctx.calls[1].url, `${BASE}/record/v1/salesOrder/eid:SHOP-1001`);
 	assert.deepEqual(out[0].json, { success: true, id: '777', location: `${BASE}/record/v1/salesOrder/777` });
 });
 

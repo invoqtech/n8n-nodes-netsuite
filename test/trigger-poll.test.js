@@ -23,7 +23,7 @@ test('first scheduled poll only records a baseline from NetSuite and emits nothi
 	assert.equal(calls.length, 1);
 	assert.match(calls[0].body.q, /SELECT TO_CHAR\(MAX\(lastmodifieddate\)/);
 	assert.deepEqual(calls[0].qs, { limit: 1, offset: 0 });
-	assert.deepEqual(staticData.trigger, { watermark: '2026-12-01 10:00:00', boundaryIds: [] });
+	assert.deepEqual(staticData.trigger, { watermark: '2026-12-01 10:00:00', boundaryIds: [], key: 'customer||createdorupdated|lastmodifieddate' });
 	assert.equal(staticData.lastTimeChecked, undefined, 'pre-1.0 state is dropped, not replayed');
 });
 
@@ -51,7 +51,7 @@ test('next poll queries from the watermark, pages, strips helper columns and sav
 	assert.equal(json.length, 1001);
 	assert.deepEqual(Object.keys(json[0]).sort(), ['_triggerMeta', 'id']);
 	assert.equal(json[0]._triggerMeta.polledFrom, '2026-12-01 10:00:00');
-	assert.deepEqual(staticData.trigger, { watermark: '2026-12-01 10:00:09', boundaryIds: ['1001'] });
+	assert.deepEqual(staticData.trigger, { watermark: '2026-12-01 10:00:09', boundaryIds: ['1001'], key: 'customer||createdorupdated|lastmodifieddate' });
 });
 
 test('records already emitted in the boundary second are not emitted twice', async () => {
@@ -72,7 +72,8 @@ test('a scheduled poll with no new records returns null and keeps the watermark'
 		responses: [{ items: [row('1001', '2026-12-01 10:00:09')], hasMore: false }],
 	});
 	assert.equal(out, null);
-	assert.deepEqual(staticData.trigger, state);
+	// State saved before 1.2.1 has no key: it is kept and takes the key of the current settings
+	assert.deepEqual(staticData.trigger, { ...state, key: 'customer||createdorupdated|lastmodifieddate' });
 });
 
 test('a manual run looks back N hours, returns records and does not move saved state', async () => {
