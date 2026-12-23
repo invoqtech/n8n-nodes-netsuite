@@ -594,6 +594,91 @@ if (process.env.NS_SMOKE_WRITE === '1') {
 			}
 		}
 	}
+
+	// Exploratory checks for items 9, 10 and 13 of VERIFY_IN_SANDBOX.md. A step
+	// that fails here is reported, but does not fail the run: its purpose is to
+	// record what NetSuite answers. Only IDs, counts and field names are printed.
+	const explore = async (label, fn) => {
+		try {
+			return await step(label, fn, { exit: false });
+		} catch {
+			return undefined;
+		}
+	};
+	await explore('C1. Node Certificate > Get Many (item 13: field names)', async () => {
+		const list = await runNode({ resource: 'certificate', operation: 'getAll' });
+		const keys = [...new Set(list.flatMap((c) => Object.keys(c)))].sort();
+		return `${list.length} certificate(s); field names: ${keys.join(', ') || '(none)'}`;
+	});
+
+	const tx = [];
+	const order = (operation, extra = {}) => ({ resource: 'record', operation, recordType: 'salesOrder', ...extra });
+	const lineCount = async (id) => {
+		const r = await authed({ method: 'GET', url: `${base}/record/v1/salesOrder/${id}/item` });
+		return r.totalResults ?? (r.items || []).length;
+	};
+	try {
+		const tpl = await explore('T1. Template: newest sales order, its customer and one item', async () => {
+			const so = (await suiteql(`SELECT t.id, t.entity FROM transaction t WHERE t.type = 'SalesOrd' ORDER BY t.id DESC`, 1)).items?.[0];
+			if (!so) throw new Error('no sales order in this account');
+			const line = (
+				await suiteql(
+					`SELECT tl.item FROM transactionline tl WHERE tl.transaction = ${Number(so.id)} AND tl.mainline = 'F' AND tl.taxline = 'F' AND tl.item IS NOT NULL`,
+					1,
+				)
+			).items?.[0];
+			if (!line) throw new Error(`sales order ${so.id} has no item line`);
+			return { entity: String(so.entity), item: String(line.item) };
+		});
+		const line = (quantity) => ({ item: { id: tpl.item }, quantity });
+		const id =
+			tpl &&
+			(await explore('T2. Node Create sales order with two lines', async () => {
+				const [r] = await runNode(
+					order('create', { fields: { jsonFields: JSON.stringify({ entity: { id: tpl.entity }, item: { items: [line(1), line(2)] } }) } }),
+				);
+				if (!r?.id) throw new Error('no id returned');
+				tx.push({ type: 'salesOrder', id: String(r.id) });
+				return `id ${r.id}, ${await lineCount(r.id)} line(s)`;
+			}));
+		const orderId = tx[0]?.id;
+		if (id && orderId) {
+			await explore('T3. Item 10: Update with one line and no option keeps the lines (merge)', async () => {
+				await runNode(order('update', { recordId: orderId, fields: { jsonFields: JSON.stringify({ item: { items: [line(3)] } }) } }));
+				const n = await lineCount(orderId);
+				if (n < 2) throw new Error(`${n} line(s) left: the update replaced the sublist without the option`);
+				return `${n} line(s) after the update`;
+			});
+			await explore('T4. Item 10: Update with Replace Sublists "item" leaves one line', async () => {
+				await runNode(
+					order('update', {
+						recordId: orderId,
+						fields: { jsonFields: JSON.stringify({ item: { items: [line(4)] } }) },
+						writeOptions: { replaceSublists: 'item' },
+					}),
+				);
+				const n = await lineCount(orderId);
+				if (n !== 1) throw new Error(`${n} line(s) left, expected 1`);
+				return '1 line after the update';
+			});
+			for (const target of ['invoice', 'itemFulfillment']) {
+				const made = await explore(`T5. Item 9: Node Transform salesOrder ${orderId} to ${target}`, async () => {
+					const [r] = await runNode(order('transform', { recordId: orderId, targetRecordType: target, fields: { jsonFields: '{}' } }));
+					if (!r?.id) throw new Error('no id returned');
+					tx.unshift({ type: target, id: String(r.id) });
+					await authed({ method: 'GET', url: `${base}/record/v1/${target}/${r.id}`, qs: { fields: 'id' } });
+					return `new ${target} ${r.id} opens`;
+				});
+				if (made) break;
+			}
+		}
+	} finally {
+		for (const t of tx) {
+			await explore(`T6. Delete ${t.type} ${t.id}`, async () => {
+				await authed({ method: 'DELETE', url: `${base}/record/v1/${t.type}/${t.id}` });
+			});
+		}
+	}
 }
 
 // Opt-in: deliberately exceeds the account's concurrency limit for a moment to
