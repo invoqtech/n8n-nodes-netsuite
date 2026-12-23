@@ -29,7 +29,7 @@ assumption.
 
 | # | Item | Status |
 |---|---|---|
-| 1 | Write responses: 204 + `Location` ending in the internal ID, also for upsert | Confirmed for POST, PATCH and PUT, also through the node itself (Create, Get, Get Many with a filter, Update, Create or Update, Delete: [run 48381732850](https://github.com/invoqtech/n8n-nodes-netsuite/actions/runs/48381732850)). Transform not run |
+| 1 | Write responses: 204 + `Location` ending in the internal ID, also for upsert | Confirmed for POST, PATCH and PUT, also through the node itself (Create, Get, Get Many with a filter, Update, Create or Update, Delete: [run 48381732850](https://github.com/invoqtech/n8n-nodes-netsuite/actions/runs/48381732850)). Transform: see item 9 |
 | 2 | Upsert URL `eid:` creates, then updates the same record | Confirmed; external IDs with a space or `/` not run |
 | 3 | Idempotent create retries | Confirmed (two PUTs, one internal ID) |
 | 4 | Page size and paging | Confirmed for SuiteQL (`transaction`) and a record collection (`invoice`): limit 1000 + offset, `hasMore`, no repeated rows. Limit 1001 is rejected (`INVALID_PARAMETER`) and an offset that is not a multiple of the limit is rejected (`INVALID_OFFSET`), so the one-page-size-per-run rule is required |
@@ -40,7 +40,7 @@ assumption.
 | 8 | Deleted records | Confirmed for customer: `recordtypeid` = `customer`, `type` = `CUSTOMER`, and the trigger's type filter matches the row. A sales order was not deleted |
 | 7b | Trigger paging | Offline: pages continue after the last row (timestamp, ID), so an edit or a delete during the read cannot skip a row. Live: smoke step 14 reads about 2,500 `transaction` rows in pages of 1,000 and compares with NetSuite's count |
 | 7c | SuiteQL query parameters | Live: smoke step 13 sends injection text as a parameter and expects 0 rows |
-| 9 | Transform | Open |
+| 9 | Transform | Confirmed through the node: a Pending Fulfillment sales order became an invoice, and the returned ID opened it ([run 51327071195](https://github.com/invoqtech/n8n-nodes-netsuite/actions/runs/51327071195)). An order that is not approved is refused by NetSuite (`USER_ERROR`). Transform to `itemFulfillment` and a transform with a body were not run |
 | 10 | Sublist replace options | Confirmed through the node on a sales order: an update with one line and no option added it (3 lines); with Replace Sublists `item` the order had 1 line ([run 51326328014](https://github.com/invoqtech/n8n-nodes-netsuite/actions/runs/51326328014)). Replace Selected Fields not run |
 | 11 | Concurrency errors and Retry-After | Confirmed: HTTP 429 with `o:errorCode` `CONCURRENCY_LIMIT_EXCEEDED` and `Retry-After: 60`; the node retries it. 2 of 25 parallel SuiteQL calls were rejected; with Max Concurrent Requests 3 none of the same 25 was |
 | 12 | Restlet string IDs | Open (needs a deployed Restlet) |
