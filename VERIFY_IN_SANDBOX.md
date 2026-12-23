@@ -44,7 +44,7 @@ assumption.
 | 10 | Sublist replace options | Open |
 | 11 | Concurrency errors and Retry-After | Confirmed: HTTP 429 with `o:errorCode` `CONCURRENCY_LIMIT_EXCEEDED` and `Retry-After: 60`; the node retries it. 2 of 25 parallel SuiteQL calls were rejected; with Max Concurrent Requests 3 none of the same 25 was |
 | 12 | Restlet string IDs | Open (needs a deployed Restlet) |
-| 13 | Certificate API | Open |
+| 13 | Certificate API | Partly: the list works with the client-credentials token and returns `algorithm`, `application`, `certificate_id`, `created`, `entity`, `revoked`, `role`, `valid_from`, `valid_until` ([run 51325536411](https://github.com/invoqtech/n8n-nodes-netsuite/actions/runs/51325536411)). The code did not read `certificate_id` before 2026-12-23. Upload and revoke not run |
 | 14 | preAuthentication persistence | Open |
 
 Also confirmed: a GET for a missing record returns HTTP 404 with
