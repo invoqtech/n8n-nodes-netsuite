@@ -227,7 +227,6 @@ export class NetSuiteInvoqApi implements ICredentialType {
 			displayName: 'Consumer Key',
 			name: 'consumerKey',
 			type: 'string',
-			typeOptions: { password: true },
 			default: '',
 			description:
 				'The Consumer Key from the integration record in NetSuite. Generated when creating an integration record.',
