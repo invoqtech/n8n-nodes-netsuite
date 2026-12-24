@@ -14,7 +14,7 @@ Oracle NetSuite for n8n, maintained by **[InvoQ Technologies](https://invoqtech.
 
 ## Contents
 
-- [What's new in 1.2.1](#whats-new-in-121)
+- [What's new in 1.3.0](#whats-new-in-130)
 - [What's new in 1.2.0](#whats-new-in-120)
 - [What's new in 1.1.0](#whats-new-in-110)
 - [Installation](#installation)
@@ -30,15 +30,18 @@ Oracle NetSuite for n8n, maintained by **[InvoQ Technologies](https://invoqtech.
 
 ---
 
-## What's new in 1.2.1
+## What's new in 1.3.0
 
-A safety release. Update if you use the trigger or write transactions.
+A safety release (1.2.1 was not published; its corrections are here). Update if you use the trigger or write transactions.
+
+- **Errors have structure** (v2): HTTP status, NetSuite error codes, the refused field, the request, and the number of attempts. See [Troubleshooting](#troubleshooting).
 
 - **Trigger no longer loses a record that NetSuite saved slowly** (v2): a record is delivered when its timestamp is 30 seconds old (option **Settle Time (Seconds)**).
 - **Create with an External ID that exists now fails** (v2) and changes nothing. Use **Create or Update** to change an existing record.
 - **Create or Update with lines is not sent a second time** after a failure with an unknown result, unless the sublist is in **Replace Sublists**.
 - **The error log no longer contains the request** (it could hold the access token).
-- See the [changelog](CHANGELOG.md) for all 14 corrections.
+- **Consumer Key is shown as text** in the credential. It is a client ID, not a secret.
+- See the [changelog](CHANGELOG.md) for all corrections.
 
 ## What's new in 1.2.0
 

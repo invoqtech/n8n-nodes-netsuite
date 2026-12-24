@@ -257,7 +257,7 @@ Certificate ID, and switches rotation off. Workflows keep running, Certificate
 > Get Many shows a "rolled back" status, and one unused certificate is left in
 NetSuite to revoke by hand.
 
-## 15. Trigger settle time uses CURRENT_DATE (1.2.1)
+## 15. Trigger settle time uses CURRENT_DATE (1.3.0)
 
 **Confirmed 2026-12-23 (sandbox).** SuiteQL compares date columns in the time
 zone of the session (the integration user). `CURRENT_DATE`, `CURRENT_TIMESTAMP`
@@ -278,7 +278,7 @@ The deleted event uses `t.deleteddate <= SYSDATE - <seconds>/86400` (step W6b).
 holds it back with a long settle time and returns it with none). Both run in
 each sandbox run with writes.
 
-## 16. Create with External ID: existence check (1.2.1)
+## 16. Create with External ID: existence check (1.3.0)
 
 **Assumption.** `GET /record/v1/{type}/eid:{value}?fields=id` returns 404 for an
 external ID that does not exist and the internal ID for one that does.

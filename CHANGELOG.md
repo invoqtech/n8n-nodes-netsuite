@@ -2,7 +2,9 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [1.3.0] - 2026-12-24
+
+Version 1.2.1 was not published to npm. This release contains its corrections also: **read the 1.2.1 section of `CHANGELOG.md` before you update**, because three of them change behaviour.
 
 ### Changed
 - **Errors have structure** (v2) — a failed request now stops the node with an API error that has the HTTP status, NetSuite's error codes, the field or line that NetSuite refused (`o:errorPath`), the request method and path, and how many times the request was sent. With **Continue On Fail** the item has `error`, `status`, `codes`, `paths`, `method`, `path` and `attempts`. Version 1 nodes keep `{ error }`.
@@ -20,7 +22,7 @@ All notable changes to this project will be documented in this file.
 - New `RELEASING.md` (with the rollback procedure) and `CONTRIBUTING.md`; the README has a table of NetSuite error codes.
 - CI fails when test coverage is below 98% lines, 89% branches or 93% functions (the values of today, measured on Node.js 24; the target is 92% branches), and runs the tests on Node.js 20 and 22 also.
 
-## [1.2.1] - 2026-12-23
+## [1.2.1] - 2026-12-23 (not published; included in 1.3.0)
 
 A safety release from a code audit. No new functions. Changes marked (v2) apply to node version 2 only.
 
