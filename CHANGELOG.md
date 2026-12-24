@@ -10,6 +10,10 @@ All notable changes to this project will be documented in this file.
 - **Debug log** — one line for each request attempt: method, URL path, result and time. No query, headers or body.
 
 ### Internal
+- The publish workflow refuses a commit that has no successful sandbox run.
+- A test fails when a parameter, resource, operation or event of a released node is removed or renamed (saved workflows would break).
+- The sandbox test removes test customers that an earlier run left, and each request has a time limit.
+- New `RELEASING.md` (with the rollback procedure) and `CONTRIBUTING.md`; the README has a table of NetSuite error codes.
 - CI fails when test coverage is below 98% lines, 89% branches or 93% functions (the values of today, measured on Node.js 24; the target is 92% branches), and runs the tests on Node.js 20 and 22 also.
 
 ## [1.2.1] - 2026-12-23

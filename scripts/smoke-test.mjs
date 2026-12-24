@@ -45,7 +45,8 @@ async function httpRequest(opts) {
 	for (const [k, v] of Object.entries(opts.qs || {})) url.searchParams.set(k, String(v));
 	const body =
 		opts.body === undefined ? undefined : typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body);
-	const res = await fetch(url, { method: opts.method || 'GET', headers: opts.headers, body });
+	// A hung connection must fail the step, not hold the job until its time limit
+	const res = await fetch(url, { method: opts.method || 'GET', headers: opts.headers, body, signal: AbortSignal.timeout(180000) });
 	const text = await res.text();
 	let data = text;
 	try {
@@ -407,6 +408,29 @@ await step('16. Create check: GET of an external ID that does not exist is a 404
 });
 
 if (process.env.NS_SMOKE_WRITE === '1') {
+	// A cancelled or failed run can leave test customers. Remove those older than one hour
+	// (a run in progress is younger). Never fails the run.
+	process.stdout.write('- W0. Remove test customers left by earlier runs ... ');
+	try {
+		const old = (
+			await suiteql(
+				`SELECT id FROM customer WHERE externalid LIKE 'n8n-smoke-%' AND datecreated < ${u.NS_NOW} - 1/24 ORDER BY id`,
+				50,
+			)
+		).items || [];
+		let removed = 0;
+		for (const row of old) {
+			try {
+				await authed({ method: 'DELETE', url: `${base}/record/v1/customer/${u.encodeRecordRef(String(row.id))}` });
+				removed++;
+			} catch {
+				// Counted below
+			}
+		}
+		console.log(`OK found ${old.length}, removed ${removed}`);
+	} catch (e) {
+		console.log(`SKIPPED (${failureLine(e)})`);
+	}
 	const externalId = `n8n-smoke-${Date.now()}`;
 	const recordBase = `${base}/record/v1/customer`;
 	const upsertUrl = `${base}/record/v1/${u.buildUpsertPath('customer', externalId, 2)}`;
