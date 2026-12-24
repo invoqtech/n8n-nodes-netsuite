@@ -105,7 +105,7 @@ export function triggerStateKey(parts: {
 
 /**
  * State to continue from, or undefined when a new baseline is needed.
- * State saved before 1.2.1 has no key: it is kept and takes the current key.
+ * State saved before 1.3.0 has no key: it is kept and takes the current key.
  */
 export function usableTriggerState(state: TriggerState | undefined, key: string): TriggerState | undefined {
 	if (!state || !state.watermark) return undefined;
