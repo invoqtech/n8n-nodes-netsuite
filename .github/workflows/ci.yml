@@ -47,13 +47,44 @@ jobs:
       - name: Run build
         run: 'npm run build'
 
-      - name: Run tests
-        run: 'npm test'
+      # Fails when coverage drops below the limits in the test:coverage script.
+      - name: Run tests with coverage limits
+        run: 'npm run test:coverage'
 
       - name: Check package contents
         run: |
           npm pack --dry-run 2>&1 | tee pack.txt
           if grep -q 'tsbuildinfo' pack.txt; then echo 'tsbuildinfo must not be published'; exit 1; fi
+
+  # The package says it supports Node.js 20.15 and later: run the tests on each
+  # supported major version. The build job above uses the version in .nvmrc.
+  compat:
+    name: node ${{ matrix.node }}
+    runs-on: ubicloud-standard-2
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['20', '22']
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: 'npm ci --ignore-scripts'
+
+      - name: Run build and tests
+        run: 'npm test'
 
   # Static analysis of the workflow files themselves (template injection,
   # excessive permissions, unpinned actions, cache poisoning, ...).

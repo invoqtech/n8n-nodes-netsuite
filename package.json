@@ -51,6 +51,7 @@
 		"test": "node --test test/*.test.js",
 		"pretest": "n8n-node build",
 		"test:only": "node --test test/*.test.js",
+		"test:coverage": "n8n-node build && node --test --experimental-test-coverage --test-coverage-lines=98 --test-coverage-branches=92 --test-coverage-functions=95 test/*.test.js",
 		"smoke": "n8n-node build && node --env-file-if-exists=.env scripts/smoke-test.mjs"
 	},
 	"files": [
