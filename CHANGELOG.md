@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 - **Errors have structure** (v2) — a failed request now stops the node with an API error that has the HTTP status, NetSuite's error codes, the field or line that NetSuite refused (`o:errorPath`), the request method and path, and how many times the request was sent. With **Continue On Fail** the item has `error`, `status`, `codes`, `paths`, `method`, `path` and `attempts`. Version 1 nodes keep `{ error }`.
+- **Consumer Key is shown as text** in the credential. It is the client ID of the integration, not a secret; the private key stays hidden. This removes the last lint warning of the n8n community node rules.
 - A Restlet error shows the script's error code, and no longer gets the hint about record fields for a 400 or 404.
 - **Debug log** — one line for each request attempt: method, URL path, result and time. No query, headers or body.
 
