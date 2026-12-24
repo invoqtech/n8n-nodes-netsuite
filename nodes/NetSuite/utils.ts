@@ -764,6 +764,86 @@ export function parseNetSuiteError(error: unknown): string {
 	return errorMessage;
 }
 
+/** What a failed NetSuite request reported, in parts a workflow or a support engineer can use */
+export interface NetSuiteErrorInfo {
+	/** NetSuite's own text: "CODE: detail", with the field or line when NetSuite names it */
+	message: string;
+	/** What to check, by HTTP status */
+	hint?: string;
+	status?: number;
+	/** o:errorCode values, or the Restlet's error.code */
+	codes: string[];
+	/** o:errorPath values: the field or sublist line NetSuite refused */
+	paths: string[];
+	method?: string;
+	/** URL path of the request, without host and query */
+	path?: string;
+	/** How many times the request was sent */
+	attempts?: number;
+}
+
+export function describeNetSuiteError(error: unknown, opts: { restlet?: boolean } = {}): NetSuiteErrorInfo {
+	const err = (error ?? {}) as AnyError;
+	const body = extractErrorBody(error);
+	const status = extractStatusCode(error);
+	const codes = netSuiteErrorCodes(body);
+	const paths: string[] = [];
+	let message = String(err.message ?? error ?? 'Unknown error');
+	if (body) {
+		const details = body['o:errorDetails'];
+		const restlet = body.error;
+		if (Array.isArray(details) && details.length > 0) {
+			message = (details as IDataObject[])
+				.map((d) => {
+					const path = d['o:errorPath'] ? String(d['o:errorPath']) : '';
+					if (path) paths.push(path);
+					return `${String(d['o:errorCode'] ?? 'ERROR')}: ${String(d.detail ?? d.message ?? '')}${path ? ` (field: ${path})` : ''}`;
+				})
+				.join('; ');
+		} else if (body.title) {
+			message = `${String(body.title)}: ${String(body.detail ?? body['o:errorCode'] ?? '')}`;
+		} else if (restlet && typeof restlet === 'object' && (restlet as IDataObject).message) {
+			const code = (restlet as IDataObject).code ? String((restlet as IDataObject).code) : '';
+			if (code) codes.push(code);
+			message = `${code ? `${code}: ` : ''}${String((restlet as IDataObject).message)}`;
+		}
+	}
+	// The 400 and 404 hints describe record requests; a Restlet decides its own meaning for them
+	const hint = status && !(opts.restlet && (status === 400 || status === 404)) ? STATUS_HINTS[status] : undefined;
+	const sent = err.netSuiteRequest as { method?: string; path?: string; attempts?: number } | undefined;
+	return {
+		message,
+		...(hint ? { hint } : {}),
+		...(status !== undefined ? { status } : {}),
+		codes: [...new Set(codes)],
+		paths,
+		...(sent?.method ? { method: sent.method } : {}),
+		...(sent?.path ? { path: sent.path } : {}),
+		...(sent?.attempts ? { attempts: sent.attempts } : {}),
+	};
+}
+
+/** URL path only: no host, and no query, because a query can hold data */
+function requestPath(url: string | undefined): string {
+	try {
+		return new URL(String(url)).pathname;
+	} catch {
+		return '';
+	}
+}
+
+/** Method, URL path and attempt count, kept on the error */
+function noteRequest(failure: unknown, method: string | undefined, url: string | undefined, attempts: number): void {
+	if (!failure || typeof failure !== 'object') return;
+	const path = requestPath(url);
+	Object.defineProperty(failure, 'netSuiteRequest', {
+		value: { method: String(method ?? 'GET').toUpperCase(), path, attempts },
+		enumerable: false,
+		configurable: true,
+		writable: true,
+	});
+}
+
 // ---------------------------------------------------------------------------
 // Retry policy
 // ---------------------------------------------------------------------------
@@ -837,6 +917,8 @@ export function isIdempotentMethod(method: string | undefined): boolean {
 }
 
 export interface RetryOptions {
+	/** Called for each failed attempt, with the number of attempts made so far */
+	onFailure?: (failure: unknown, attempts: number) => void;
 	/** The execution's cancel signal: when it aborts, waits end and nothing more is sent */
 	signal?: AbortSignal;
 	/** Retries after the first attempt. 0 disables retrying. */
@@ -879,6 +961,7 @@ export async function requestWithRetry<T>(send: () => Promise<T>, opts: RetryOpt
 		} catch (error) {
 			failure = error;
 		}
+		opts.onFailure?.(failure, attempt + 1);
 		// The error is already a NodeApiError from n8n's request helper: rethrow it unchanged.
 		if (attempt >= maxRetries) throw failure;
 		const decision = getRetryDecision(failure, { idempotent, attempt, random: opts.random });
@@ -1007,7 +1090,26 @@ export async function netSuiteRequest(
 		async () =>
 			await withAccountSlot(
 				retry.concurrency,
-				async () => await this.helpers.httpRequestWithAuthentication.call(this, 'netSuiteInvoqApi', options),
+				async () => {
+					// One debug line for each attempt: method, URL path, result, time. No query, headers or body.
+					const started = Date.now();
+					const line = (result: string) =>
+						this.logger?.debug?.(
+							`NetSuite ${String(options.method ?? 'GET').toUpperCase()} ${requestPath(options.url)} ${result} ${Date.now() - started} ms`,
+						);
+					const outcome = await Promise.resolve()
+						.then(async () => await this.helpers.httpRequestWithAuthentication.call(this, 'netSuiteInvoqApi', options))
+						.then(
+							(value: unknown) => ({ value }),
+							(failure: unknown) => ({ failure: failure ?? new Error('Unknown error') }),
+						);
+					if ('failure' in outcome) {
+						line(`failed (HTTP ${extractStatusCode(outcome.failure) ?? 'none'})`);
+						throw outcome.failure;
+					}
+					line('ok');
+					return outcome.value;
+				},
 				{
 					onTimeout: (waitedMs) =>
 						this.logger.warn(
@@ -1019,6 +1121,7 @@ export async function netSuiteRequest(
 			maxRetries: retry.maxRetries,
 			idempotent,
 			signal,
+			onFailure: (failure, attempts) => noteRequest(failure, options.method, options.url, attempts),
 			onRetry: ({ attempt, delayMs, reason }) =>
 				this.logger.warn(
 					`NetSuite request ${options.method ?? 'GET'} ${options.url} failed (${reason}); retry ${attempt} in ${delayMs} ms`,

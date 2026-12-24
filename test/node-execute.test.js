@@ -261,7 +261,8 @@ test('a concurrency limit (429) is retried and the item then succeeds', async ()
 test('without continueOnFail an API error stops the node with the item index', async () => {
 	await assert.rejects(
 		run({ params: rec('get', { recordId: '999' }), responses: [NS_404()] }),
-		(e) => e.name === 'NodeOperationError' && e.context?.itemIndex === 0,
+		// v2: a NodeApiError, so n8n shows the HTTP status
+		(e) => e.name === 'NodeApiError' && e.httpCode === '404' && e.context?.itemIndex === 0,
 	);
 });
 

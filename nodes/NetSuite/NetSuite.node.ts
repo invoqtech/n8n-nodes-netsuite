@@ -6,11 +6,12 @@ import type {
 	INodeType,
 	INodeTypeDescription,
 } from 'n8n-workflow';
-import { NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
+import { NodeApiError, NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
 
 import { listCertificates, revokeCertificate } from './certificates';
 import {
 	assertIdentifier,
+	describeNetSuiteError,
 	assertPathValue,
 	extractStatusCode,
 	isRepeatableUpsert,
@@ -1009,15 +1010,40 @@ export class NetSuite implements INodeType {
 					throw new NodeOperationError(this.getNode(), error, { itemIndex: i });
 				}
 
-				const errorMessage = parseNetSuiteError(error);
+				const info = describeNetSuiteError(error, { restlet: resource === 'restlet' });
+				const errorMessage = info.hint ? `${info.message} — ${info.hint}` : info.message;
 				// Message only: the error object can hold the request headers (access token) and body
 				this.logger.error(`NetSuite error: ${errorMessage}`);
 
 				if (this.continueOnFail()) {
-					returnData.push({ json: { error: errorMessage }, pairedItem: { item: i } });
+					// v2: the parts of the failure as fields, so a workflow can branch on status or code
+					const json: IDataObject =
+						typeVersion >= 2 ? { error: errorMessage, ...info, message: undefined } : { error: errorMessage };
+					delete json.message;
+					delete json.hint;
+					returnData.push({ json, pairedItem: { item: i } });
 					continue;
 				}
-				throw new NodeOperationError(this.getNode(), errorMessage, { itemIndex: i });
+				if (typeVersion < 2 || info.status === undefined) {
+					throw new NodeOperationError(this.getNode(), errorMessage, { itemIndex: i });
+				}
+				// A new object, not the caught error: that one can hold the request headers
+				throw new NodeApiError(
+					this.getNode(),
+					{ message: info.message, status: info.status, codes: info.codes, paths: info.paths },
+					{
+						message: info.message,
+						description: [
+							info.hint,
+							info.method && info.path ? `Request: ${info.method} ${info.path}` : '',
+							info.attempts && info.attempts > 1 ? `Sent ${info.attempts} times.` : '',
+						]
+							.filter(Boolean)
+							.join(' '),
+						httpCode: String(info.status),
+						itemIndex: i,
+					},
+				);
 			}
 		}
 
