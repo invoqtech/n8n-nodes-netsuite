@@ -273,6 +273,38 @@ The certificate API's response formats could not be verified; see [VERIFY_IN_SAN
 | `NetSuite returned 100000 of … rows and then stopped…` | Set SuiteQL option Page By Column (for example `id`), narrow the query, or turn on Allow Truncated Results |
 | `429` / `CONCURRENCY_LIMIT_EXCEEDED`, runs stall for a minute | Set **Max Concurrent Requests** on the credential just under the account's limit (Setup > Integration > Integration Governance) |
 | A version 1 trigger never fires on a transaction type | Use a version 2 trigger, which polls the `transaction` table |
+| `A … with external ID "…" already exists … Nothing was changed.` | Create does not change an existing record. Use **Create or Update**, or a different External ID |
+| `Record Type is not valid…` | The record type has a character that is not a letter, digit or underscore. Use the REST name, for example `salesOrder` or `customrecord_my_type` |
+| The trigger delivers a record about 30 seconds late | This is the **Settle Time**: it prevents the loss of records that NetSuite saves slowly. Decrease it in the trigger Options if your account has no slow saves |
+
+### NetSuite error codes
+
+A version 2 node shows these in the error, and gives them in `codes` with **Continue On Fail**.
+
+| Code | HTTP | Meaning | What to do |
+|---|---|---|---|
+| `INVALID_LOGIN` / token exchange 400 or 401 | 400, 401 | NetSuite refused the credential | Check Account ID, Consumer Key, Certificate ID and private key. See **Setup > Users/Roles > View Login Audit Trail** in NetSuite: it gives the real reason |
+| `INSUFFICIENT_PERMISSION` | 403 | The role of the integration does not have a permission | Add the permission that the message names to the role |
+| `NONEXISTENT_ID` | 404 | No record with this ID or External ID | Check the ID and the record type |
+| `INVALID_CONTENT`, `INVALID_FLD`, `USER_ERROR` | 400 | A field name or value is wrong, or a mandatory field is missing | See `paths` (the field or line). On OneWorld accounts, `subsidiary` is frequently the missing field |
+| `INVALID_PARAMETER`, `INVALID_OFFSET` | 400, 404 | A query, limit or offset that NetSuite does not accept | For SuiteQL, test the query in NetSuite. A limit must be 1000 or less |
+| `CONCURRENCY_LIMIT_EXCEEDED`, `REQUEST_LIMIT_EXCEEDED` | 429 | The account's concurrency limit | Set **Max Concurrent Requests** on the credential |
+| `RCRD_HAS_BEEN_CHANGED` | 400 | A different user or script changed the record at the same time | Do the step again |
+
+### Error output (version 2)
+
+With **Continue On Fail**, a failed item has these fields:
+
+| Field | Content |
+|---|---|
+| `error` | The message, with a hint |
+| `status` | HTTP status |
+| `codes` | NetSuite error codes |
+| `paths` | The fields or lines that NetSuite refused |
+| `method`, `path` | The request (no host, no query) |
+| `attempts` | How many times the request was sent |
+
+Set the n8n log level to `debug` to get one line for each request: method, path, result and time.
 
 `scripts/smoke-test.mjs` checks a sandbox without n8n.
 
