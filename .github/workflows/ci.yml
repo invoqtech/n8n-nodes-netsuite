@@ -86,6 +86,42 @@ jobs:
       - name: Run build and tests
         run: 'npm test'
 
+  # Installs the packed package in a real n8n and runs a workflow against a
+  # local stand-in for NetSuite (test/e2e). No secrets: it also runs for forks.
+  e2e:
+    name: e2e (n8n ${{ matrix.n8n }})
+    runs-on: ubicloud-standard-2
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # An exact version: a new n8n release must not break pull requests by surprise.
+        n8n: ['2.50.19']
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: 'npm ci --ignore-scripts'
+
+      - name: Build
+        run: 'npm run build'
+
+      - name: Run a workflow in n8n against the NetSuite stand-in
+        env:
+          N8N_VERSION: ${{ matrix.n8n }}
+        run: 'test/e2e/run.sh "$RUNNER_TEMP/e2e"'
+
   # Static analysis of the workflow files themselves (template injection,
   # excessive permissions, unpinned actions, cache poisoning, ...).
   zizmor:

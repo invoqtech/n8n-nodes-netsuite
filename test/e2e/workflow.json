@@ -1,0 +1,43 @@
+[
+	{
+		"id": "e2e1",
+		"name": "NetSuite e2e",
+		"active": false,
+		"settings": {},
+		"nodes": [
+			{ "id": "n0", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "typeVersion": 1, "position": [0, 0], "parameters": {} },
+			{
+				"id": "n1", "name": "Get", "type": "@invoqtech/n8n-nodes-netsuite.netSuite", "typeVersion": 2, "position": [200, 0],
+				"parameters": { "resource": "record", "operation": "get", "recordType": { "__rl": true, "mode": "id", "value": "customer" }, "recordId": "1" },
+				"credentials": { "netSuiteInvoqApi": { "id": "e2ecred", "name": "NetSuite e2e" } }
+			},
+			{
+				"id": "n2", "name": "Query", "type": "@invoqtech/n8n-nodes-netsuite.netSuite", "typeVersion": 2, "position": [400, 0],
+				"parameters": {
+					"resource": "suiteql", "operation": "execute", "queryTemplate": "custom",
+					"query": "SELECT id FROM customer WHERE companyname = ?", "returnAll": false, "limit": 2,
+					"suiteqlOptions": { "queryParameters": { "values": [{ "type": "text", "value": "={{ $json.companyName }}'s" }] } }
+				},
+				"credentials": { "netSuiteInvoqApi": { "id": "e2ecred", "name": "NetSuite e2e" } }
+			},
+			{
+				"id": "n3", "name": "Create", "type": "@invoqtech/n8n-nodes-netsuite.netSuite", "typeVersion": 2, "position": [600, 0],
+				"executeOnce": true,
+				"parameters": { "resource": "record", "operation": "create", "recordType": { "__rl": true, "mode": "id", "value": "customer" }, "fields": { "jsonFields": "={{ { companyName: 'New' } }}" } },
+				"credentials": { "netSuiteInvoqApi": { "id": "e2ecred", "name": "NetSuite e2e" } }
+			},
+			{
+				"id": "n4", "name": "Bad Update", "type": "@invoqtech/n8n-nodes-netsuite.netSuite", "typeVersion": 2, "position": [800, 0],
+				"onError": "continueRegularOutput",
+				"parameters": { "resource": "record", "operation": "update", "recordType": { "__rl": true, "mode": "id", "value": "salesOrder" }, "recordId": "7", "fields": { "jsonFields": "{\"memo\":\"x\"}" } },
+				"credentials": { "netSuiteInvoqApi": { "id": "e2ecred", "name": "NetSuite e2e" } }
+			}
+		],
+		"connections": {
+			"Start": { "main": [[{ "node": "Get", "type": "main", "index": 0 }]] },
+			"Get": { "main": [[{ "node": "Query", "type": "main", "index": 0 }]] },
+			"Query": { "main": [[{ "node": "Create", "type": "main", "index": 0 }]] },
+			"Create": { "main": [[{ "node": "Bad Update", "type": "main", "index": 0 }]] }
+		}
+	}
+]

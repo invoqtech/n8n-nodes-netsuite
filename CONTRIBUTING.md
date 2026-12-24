@@ -31,6 +31,14 @@ Node.js 20.15 or later. CI uses the version in `.nvmrc` and also runs the tests 
 | `credentials/NetSuiteInvoqApi.credentials.ts` | OAuth 2.0 client credentials with a certificate |
 | `scripts/smoke-test.mjs` | The test against a real NetSuite sandbox |
 
+## End-to-end test
+
+`test/e2e/run.sh <work directory>` installs the packed package in a real n8n and runs a workflow against a stand-in for NetSuite (`test/e2e/mock-netsuite.mjs`). It needs Node.js 24 and openssl, no account and no secrets. The first run installs n8n in the work directory (about 3 GB, some minutes).
+
+```bash
+N8N_VERSION=2.50.19 test/e2e/run.sh ~/n8n-e2e
+```
+
 ## Sandbox test on your computer
 
 Copy `.env.example` to `.env`, fill in the values of a **sandbox** account, then:
