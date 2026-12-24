@@ -139,6 +139,17 @@ jobs:
       - name: Test
         run: 'npm test'
 
+      # A list of what the published package contains and depends on
+      # (CycloneDX). The package has no runtime dependencies; this proves it.
+      - name: Software bill of materials
+        run: 'npm sbom --sbom-format cyclonedx --omit dev > sbom.cdx.json'
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: sbom.cdx.json
+          retention-days: 90
+
   publish:
     name: Publish to npm
     needs: verify
