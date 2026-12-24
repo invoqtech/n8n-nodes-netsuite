@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file.
 
 ### Internal
 - **End-to-end test in a real n8n** (`test/e2e`): CI installs the packed package in n8n 2.50.19 and runs a workflow (Get, SuiteQL with a parameter, Create, a failed Update) against a local stand-in for NetSuite. It needs no secrets, so it also runs on pull requests from forks.
+- CodeQL (sources and workflow files) and OpenSSF Scorecard run in CI; each release keeps a software bill of materials (CycloneDX).
 - The publish workflow refuses a commit that has no successful sandbox run.
 - A test fails when a parameter, resource, operation or event of a released node is removed or renamed (saved workflows would break).
 - The sandbox test removes test customers that an earlier run left, and each request has a time limit.
