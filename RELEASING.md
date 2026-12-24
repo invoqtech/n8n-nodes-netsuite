@@ -21,7 +21,7 @@
 
 4. The **Publish** workflow verifies, then publishes to npm with provenance.
 5. Check: `npm view @invoqtech/n8n-nodes-netsuite dist-tags`.
-6. Make a GitHub Release for the tag, with the changelog section as the text.
+6. The workflow makes the GitHub Release for the tag, with the changelog section as the text. A version with a hyphen (`1.3.0-rc.1`) becomes a pre-release.
 
 ## Pre-release
 
